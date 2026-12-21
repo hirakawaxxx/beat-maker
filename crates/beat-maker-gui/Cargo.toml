@@ -1,0 +1,9 @@
+[package]
+name = "beat-maker-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beat-maker-core = { path = "../beat-maker-core" }
+iced = { version = "0.14", features = ["canvas", "tokio", "wgpu"] }
