@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 beat-maker-core = { path = "../beat-maker-core" }
 iced = { version = "0.14", features = ["canvas", "tokio", "wgpu"] }
+notify = "9"
+serde_json = "1"

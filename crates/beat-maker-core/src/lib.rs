@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod command;
 pub mod model;
+pub mod persistence;
 
 #[cfg(feature = "audio-output")]
 pub use audio::{AudioEngine, TransportClock};
@@ -15,6 +16,7 @@ pub use model::{
     BEATS_PER_BAR, Category, ClipId, DEFAULT_STEPS_PER_BAR, LoopPattern, MAX_BPM, MIN_BPM,
     PatternId, PlacedClip, ProjectState, StepNote, Track, TrackId, draft_pattern_from_prompt,
 };
+pub use persistence::{PersistenceError, load_project_json, save_project_json_atomic};
 
 #[cfg(test)]
 mod tests {

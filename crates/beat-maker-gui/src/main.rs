@@ -2,20 +2,24 @@ mod theme;
 mod timeline;
 mod visualizer;
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use beat_maker_core::{
     AudioEngine, BUILTIN_SYNTH_NAME, Category, ClipId, Command, CommandOutcome,
-    DEFAULT_STEPS_PER_BAR, MAX_BPM, MIN_BPM, PatternId, ProjectState, Track, discover_soundfonts,
-    draft_pattern_from_prompt, export_project_json, export_wav,
+    DEFAULT_STEPS_PER_BAR, MAX_BPM, MIN_BPM, PatternId, PersistenceError, ProjectState, Track,
+    discover_soundfonts, draft_pattern_from_prompt, export_project_json, export_wav,
+    load_project_json, save_project_json_atomic,
 };
 use iced::alignment;
+use iced::futures::{SinkExt, StreamExt, channel::mpsc};
 use iced::widget::{
     Space, button, canvas, column, container, mouse_area, pick_list, row, scrollable, shader,
     slider, stack, text, text_input,
 };
 use iced::{Color, Element, Font, Length, Size, Subscription, Task, mouse, window};
+use notify::{EventKind, RecursiveMode, Watcher};
 
 use timeline::{RULER_HEIGHT, TRACK_HEIGHT, TimelineCanvas, TimelineEvent};
 use visualizer::{BeatVisualizer, compute_beat_energy};
@@ -117,6 +121,8 @@ struct ResizeState {
 
 struct App {
     project: ProjectState,
+    project_path: Option<PathBuf>,
+    last_saved_json: Option<Vec<u8>>,
     audio_engine: Option<AudioEngine>,
     audio_init_error: Option<String>,
     soundfont_options: Vec<String>,
@@ -167,7 +173,92 @@ enum Message {
     SetTrackVolume(u32, f32),
     ToggleStep(u8),
     Timeline(TimelineEvent),
+    ExternalProjectChanged,
     Tick(Instant),
+}
+
+fn parse_project_arg() -> Result<Option<PathBuf>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut project_path = None;
+
+    while let Some(arg) = args.next() {
+        if arg == "--project" {
+            let value = args
+                .next()
+                .ok_or_else(|| "missing path after --project".to_string())?;
+            project_path = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--project=") {
+            if value.is_empty() {
+                return Err("missing path in --project=<path>".to_string());
+            }
+            project_path = Some(PathBuf::from(value));
+        }
+    }
+
+    Ok(project_path)
+}
+
+fn normalize_project_path(raw: PathBuf) -> PathBuf {
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&raw))
+            .unwrap_or(raw)
+    };
+    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    abs
+}
+
+#[allow(clippy::ptr_arg)] // iced::Subscription::run_with requires fn(&D) where D: Hash + 'static
+fn watch_project_file(path: &PathBuf) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let target = path.clone();
+    iced::stream::channel(16, move |mut output: mpsc::Sender<Message>| async move {
+        let Some(target_name) = target.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return;
+        };
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let (raw_tx, mut raw_rx) = mpsc::unbounded();
+        let watcher_result =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(event) = res else {
+                    return;
+                };
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                if event
+                    .paths
+                    .iter()
+                    .any(|p| p.file_name() == Some(target_name.as_os_str()))
+                {
+                    let _ = raw_tx.unbounded_send(());
+                }
+            });
+
+        let Ok(mut watcher) = watcher_result else {
+            return;
+        };
+        if watcher.watch(&parent, RecursiveMode::NonRecursive).is_err() {
+            return;
+        }
+
+        while let Some(()) = raw_rx.next().await {
+            if output.send(Message::ExternalProjectChanged).await.is_err() {
+                break;
+            }
+        }
+        drop(watcher);
+    })
 }
 
 impl From<TimelineEvent> for Message {
@@ -178,7 +269,44 @@ impl From<TimelineEvent> for Message {
 
 impl App {
     fn boot() -> Self {
-        let project = ProjectState::demo_preset();
+        let mut status_error = None;
+        let mut last_saved_json = None;
+
+        let (project_path, project) = match parse_project_arg() {
+            Ok(Some(raw_path)) => {
+                let path = normalize_project_path(raw_path);
+                match load_project_json(&path) {
+                    Ok(loaded) => {
+                        last_saved_json = std::fs::read(&path).ok();
+                        (Some(path), loaded)
+                    }
+                    Err(PersistenceError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+                        let demo = ProjectState::demo_preset();
+                        match save_project_json_atomic(&demo, &path) {
+                            Ok(()) => {
+                                last_saved_json = serde_json::to_string_pretty(&demo)
+                                    .ok()
+                                    .map(String::into_bytes);
+                            }
+                            Err(save_err) => {
+                                status_error = Some(save_err.to_string());
+                            }
+                        }
+                        (Some(path), demo)
+                    }
+                    Err(err) => {
+                        status_error = Some(err.to_string());
+                        (Some(path), ProjectState::demo_preset())
+                    }
+                }
+            }
+            Ok(None) => (None, ProjectState::demo_preset()),
+            Err(err) => {
+                status_error = Some(err);
+                (None, ProjectState::demo_preset())
+            }
+        };
+
         let selected_pattern_id = project
             .patterns
             .first()
@@ -199,6 +327,8 @@ impl App {
 
         Self {
             project,
+            project_path,
+            last_saved_json,
             audio_engine,
             audio_init_error,
             soundfont_options,
@@ -220,8 +350,88 @@ impl App {
             export_status: None,
             export_is_error: false,
             last_tick: None,
-            status_error: None,
+            status_error,
         }
+    }
+
+    fn persist_project(&mut self) {
+        let Some(path) = self.project_path.clone() else {
+            return;
+        };
+        let bytes = serde_json::to_string_pretty(&self.project)
+            .ok()
+            .map(String::into_bytes);
+        match save_project_json_atomic(&self.project, &path) {
+            Ok(()) => {
+                self.last_saved_json = bytes;
+            }
+            Err(err) => {
+                self.status_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn reload_external_project(&mut self) {
+        let Some(path) = self.project_path.clone() else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(err) => {
+                self.status_error = Some(format!("project reload error: {err}"));
+                return;
+            }
+        };
+
+        // Ignore filesystem notifications caused by our own atomic save.
+        if self.last_saved_json.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+
+        let loaded: ProjectState = match serde_json::from_slice(&bytes) {
+            Ok(project) => project,
+            Err(err) => {
+                self.status_error = Some(format!("project JSON error: {err}"));
+                return;
+            }
+        };
+
+        let (live_playing, live_beat) = match &self.audio_engine {
+            Some(engine) => {
+                let clock = engine.clock();
+                (clock.is_playing(), clock.playhead_beats())
+            }
+            None => (self.project.is_playing, self.project.playhead_beats),
+        };
+
+        self.project = loaded;
+        self.project.is_playing = live_playing;
+        self.project.playhead_beats = live_beat.clamp(0.0, self.project.total_beats());
+        self.last_saved_json = Some(bytes);
+        self.status_error = None;
+
+        if self
+            .selected_clip_id
+            .is_some_and(|id| self.project.clip(id).is_none())
+        {
+            self.selected_clip_id = None;
+        }
+        if self.project.pattern(self.selected_pattern_id).is_none() {
+            self.selected_pattern_id = self
+                .project
+                .patterns
+                .first()
+                .map(|p| p.id)
+                .unwrap_or(PatternId(1));
+        }
+        if self
+            .dragging_library_pattern
+            .is_some_and(|id| self.project.pattern(id).is_none())
+        {
+            self.dragging_library_pattern = None;
+        }
+
+        self.sync_audio();
     }
 
     fn sync_audio(&mut self) {
@@ -296,13 +506,26 @@ impl App {
         if self.project.is_playing {
             subs.push(iced::time::every(Duration::from_millis(16)).map(Message::Tick));
         }
+        if let Some(path) = &self.project_path {
+            subs.push(Subscription::run_with(path.clone(), watch_project_file));
+        }
         Subscription::batch(subs)
     }
 
     fn run_command(&mut self, command: Command) -> Option<CommandOutcome> {
+        let should_persist = !matches!(
+            command,
+            Command::TogglePlay
+                | Command::Stop
+                | Command::SeekBeat(_)
+                | Command::AdvancePlayhead { .. }
+        );
         match self.project.apply(command) {
             Ok(outcome) => {
                 self.status_error = None;
+                if should_persist {
+                    self.persist_project();
+                }
                 Some(outcome)
             }
             Err(err) => {
@@ -667,6 +890,9 @@ impl App {
                     self.dragging_library_pattern = None;
                 }
             },
+            Message::ExternalProjectChanged => {
+                self.reload_external_project();
+            }
             Message::Tick(now) => {
                 if let Some(engine) = &mut self.audio_engine {
                     let clock = engine.clock();
@@ -1577,38 +1803,59 @@ impl App {
             );
         }
 
-        header = header.push(Space::new().width(Length::Fill)).push(
-            if let Some(err) = &self.status_error {
-                text(format!("ERR: {err}"))
-                    .size(10)
-                    .font(Font::MONOSPACE)
-                    .color(theme::DANGER)
-            } else if let Some(engine) = &self.audio_engine {
-                let sr = engine.sample_rate();
-                let rate_label = if sr.is_multiple_of(1000) {
-                    format!("{}kHz", sr / 1000)
-                } else {
-                    format!("{:.1}kHz", sr as f32 / 1000.0)
-                };
-                text(format!(
-                    "AUDIO: {} · {rate_label}",
-                    self.project.soundfont_name.to_uppercase()
-                ))
+        header = header.push(Space::new().width(Length::Fill));
+        if let Some(path) = &self.project_path {
+            let file_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project.json");
+            header = header.push(
+                container(
+                    text(format!("SYNC: {file_label}"))
+                        .size(9)
+                        .font(Font::MONOSPACE)
+                        .color(theme::ACCENT_LOOP),
+                )
+                .padding([2, 6])
+                .style(|_| {
+                    theme::pill_badge(
+                        theme::with_alpha(theme::ACCENT_LOOP, 0.5),
+                        theme::with_alpha(theme::ACCENT_LOOP, 0.12),
+                        theme::ACCENT_LOOP,
+                    )
+                }),
+            );
+        }
+        header = header.push(if let Some(err) = &self.status_error {
+            text(format!("ERR: {err}"))
                 .size(10)
                 .font(Font::MONOSPACE)
-                .color(theme::ACCENT_PLAY)
-            } else if let Some(err) = &self.audio_init_error {
-                text(format!("AUDIO UNAVAILABLE: {err}"))
-                    .size(10)
-                    .font(Font::MONOSPACE)
-                    .color(theme::DANGER)
+                .color(theme::DANGER)
+        } else if let Some(engine) = &self.audio_engine {
+            let sr = engine.sample_rate();
+            let rate_label = if sr.is_multiple_of(1000) {
+                format!("{}kHz", sr / 1000)
             } else {
-                text("AUDIO: OFFLINE")
-                    .size(10)
-                    .font(Font::MONOSPACE)
-                    .color(theme::ACCENT_SOLO)
-            },
-        );
+                format!("{:.1}kHz", sr as f32 / 1000.0)
+            };
+            text(format!(
+                "AUDIO: {} · {rate_label}",
+                self.project.soundfont_name.to_uppercase()
+            ))
+            .size(10)
+            .font(Font::MONOSPACE)
+            .color(theme::ACCENT_PLAY)
+        } else if let Some(err) = &self.audio_init_error {
+            text(format!("AUDIO UNAVAILABLE: {err}"))
+                .size(10)
+                .font(Font::MONOSPACE)
+                .color(theme::DANGER)
+        } else {
+            text("AUDIO: OFFLINE")
+                .size(10)
+                .font(Font::MONOSPACE)
+                .color(theme::ACCENT_SOLO)
+        });
 
         let mut step_row = row![].spacing(4).align_y(alignment::Vertical::Center);
         for step in 0..steps_count {
