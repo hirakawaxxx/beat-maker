@@ -2,11 +2,13 @@ mod theme;
 mod timeline;
 mod visualizer;
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use beat_maker_core::{
-    Category, ClipId, Command, CommandOutcome, DEFAULT_STEPS_PER_BAR, MAX_BPM, MIN_BPM, PatternId,
-    ProjectState, Track, draft_pattern_from_prompt,
+    AudioEngine, BUILTIN_SYNTH_NAME, Category, ClipId, Command, CommandOutcome,
+    DEFAULT_STEPS_PER_BAR, MAX_BPM, MIN_BPM, PatternId, ProjectState, Track, discover_soundfonts,
+    draft_pattern_from_prompt, export_project_json, export_wav,
 };
 use iced::alignment;
 use iced::widget::{
@@ -18,7 +20,9 @@ use iced::{Color, Element, Font, Length, Size, Subscription, Task, mouse, window
 use timeline::{RULER_HEIGHT, TRACK_HEIGHT, TimelineCanvas, TimelineEvent};
 use visualizer::{BeatVisualizer, compute_beat_energy};
 
-const SOUNDFONTS: [&str; 3] = ["GM_Standard.sf2", "TR808_Kit.sf2", "LoFi_Keys.sf2"];
+const SOUNDFONTS_DIR: &str = "soundfonts";
+const EXPORTS_DIR: &str = "exports";
+const DEFAULT_EXPORT_SAMPLE_RATE: u32 = 44_100;
 const QUICK_PROMPTS: [&str; 3] = ["Lo-Fi Drums", "Acid Bass", "Chill Pad"];
 
 const DEFAULT_LIBRARY_WIDTH: f32 = 240.0;
@@ -113,6 +117,9 @@ struct ResizeState {
 
 struct App {
     project: ProjectState,
+    audio_engine: Option<AudioEngine>,
+    audio_init_error: Option<String>,
+    soundfont_options: Vec<String>,
     selected_pattern_id: PatternId,
     selected_clip_id: Option<ClipId>,
     dragging_library_pattern: Option<PatternId>,
@@ -127,6 +134,7 @@ struct App {
     export_open: bool,
     export_format: ExportFormat,
     export_status: Option<String>,
+    export_is_error: bool,
     last_tick: Option<Instant>,
     status_error: Option<String>,
 }
@@ -142,7 +150,7 @@ enum Message {
     ToggleAiChat,
     ToggleExport,
     SetExportFormat(ExportFormat),
-    RunMockExport,
+    RunExport,
     AiInputChanged(String),
     SendAiChat,
     SendQuickPrompt(&'static str),
@@ -177,8 +185,23 @@ impl App {
             .map(|p| p.id)
             .unwrap_or(PatternId(1));
 
+        let mut soundfont_options = vec![BUILTIN_SYNTH_NAME.to_string()];
+        for path in discover_soundfonts(PathBuf::from(SOUNDFONTS_DIR).as_path()) {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                soundfont_options.push(name.to_string());
+            }
+        }
+
+        let (audio_engine, audio_init_error) = match AudioEngine::start(&project) {
+            Ok(engine) => (Some(engine), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+
         Self {
             project,
+            audio_engine,
+            audio_init_error,
+            soundfont_options,
             selected_pattern_id,
             selected_clip_id: None,
             dragging_library_pattern: None,
@@ -195,8 +218,24 @@ impl App {
             export_open: false,
             export_format: ExportFormat::Wav,
             export_status: None,
+            export_is_error: false,
             last_tick: None,
             status_error: None,
+        }
+    }
+
+    fn sync_audio(&mut self) {
+        if let Some(engine) = &mut self.audio_engine {
+            engine.sync_project(&self.project);
+            engine.collect_garbage();
+        }
+    }
+
+    fn selected_soundfont_path(&self) -> Option<PathBuf> {
+        if self.project.soundfont_name == BUILTIN_SYNTH_NAME {
+            None
+        } else {
+            Some(PathBuf::from(SOUNDFONTS_DIR).join(&self.project.soundfont_name))
         }
     }
 
@@ -313,7 +352,11 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TogglePlay => {
-                self.run_command(Command::TogglePlay);
+                if self.run_command(Command::TogglePlay).is_some()
+                    && let Some(engine) = &mut self.audio_engine
+                {
+                    engine.set_playing(self.project.is_playing);
+                }
                 self.last_tick = if self.project.is_playing {
                     Some(Instant::now())
                 } else {
@@ -321,19 +364,49 @@ impl App {
                 };
             }
             Message::Stop => {
-                self.run_command(Command::Stop);
+                if self.run_command(Command::Stop).is_some()
+                    && let Some(engine) = &mut self.audio_engine
+                {
+                    engine.stop();
+                }
                 self.last_tick = None;
             }
             Message::ToggleLoop => {
-                self.run_command(Command::ToggleLoop);
+                if self.run_command(Command::ToggleLoop).is_some() {
+                    self.sync_audio();
+                }
             }
             Message::ChangeBpm(delta) => {
                 let target = (self.project.bpm as i32 + delta as i32)
                     .clamp(MIN_BPM as i32, MAX_BPM as i32) as u16;
-                self.run_command(Command::SetBpm(target));
+                if self.run_command(Command::SetBpm(target)).is_some() {
+                    self.sync_audio();
+                }
             }
             Message::SelectSoundFont(name) => {
-                self.run_command(Command::SelectSoundFont(name));
+                if name == BUILTIN_SYNTH_NAME {
+                    if self.run_command(Command::SelectSoundFont(name)).is_some()
+                        && let Some(engine) = &mut self.audio_engine
+                    {
+                        engine.use_fallback_synth();
+                        engine.collect_garbage();
+                    }
+                } else {
+                    let path = PathBuf::from(SOUNDFONTS_DIR).join(&name);
+                    if let Some(engine) = &mut self.audio_engine {
+                        match engine.load_soundfont_file(&path) {
+                            Ok(()) => {
+                                engine.collect_garbage();
+                                self.run_command(Command::SelectSoundFont(name));
+                            }
+                            Err(err) => {
+                                self.status_error = Some(err.to_string());
+                            }
+                        }
+                    } else {
+                        self.run_command(Command::SelectSoundFont(name));
+                    }
+                }
             }
             Message::ToggleVisualizer => {
                 self.visualizer_enabled = !self.visualizer_enabled;
@@ -345,18 +418,60 @@ impl App {
                 self.export_open = !self.export_open;
                 if !self.export_open {
                     self.export_status = None;
+                    self.export_is_error = false;
                 }
             }
             Message::SetExportFormat(format) => {
                 self.export_format = format;
                 self.export_status = None;
+                self.export_is_error = false;
             }
-            Message::RunMockExport => {
-                self.export_status = Some(format!(
-                    "Mock exported: beat-maker_{}bpm.{}",
+            Message::RunExport => {
+                let filename = format!(
+                    "beat-maker_{}bpm.{}",
                     self.project.bpm,
                     self.export_format.extension()
-                ));
+                );
+                let out_path = PathBuf::from(EXPORTS_DIR).join(&filename);
+                match self.export_format {
+                    ExportFormat::Wav => {
+                        let sample_rate = self
+                            .audio_engine
+                            .as_ref()
+                            .map(AudioEngine::sample_rate)
+                            .unwrap_or(DEFAULT_EXPORT_SAMPLE_RATE);
+                        let sf_path = self.selected_soundfont_path();
+                        match export_wav(&self.project, &out_path, sample_rate, sf_path.as_deref())
+                        {
+                            Ok(report) => {
+                                self.export_is_error = false;
+                                self.export_status = Some(format!(
+                                    "Saved {} ({:.1}s)",
+                                    report.path.display(),
+                                    report.duration_seconds
+                                ));
+                            }
+                            Err(err) => {
+                                self.export_is_error = true;
+                                self.export_status = Some(format!("Export failed: {err}"));
+                            }
+                        }
+                    }
+                    ExportFormat::Json => match export_project_json(&self.project, &out_path) {
+                        Ok(()) => {
+                            self.export_is_error = false;
+                            self.export_status = Some(format!("Saved {}", out_path.display()));
+                        }
+                        Err(err) => {
+                            self.export_is_error = true;
+                            self.export_status = Some(format!("Export failed: {err}"));
+                        }
+                    },
+                    ExportFormat::Midi => {
+                        self.export_is_error = false;
+                        self.export_status = Some("MIDI export coming in next phase".to_string());
+                    }
+                }
             }
             Message::AiInputChanged(value) => {
                 self.ai_input = value;
@@ -416,11 +531,16 @@ impl App {
                     Category::Chords => (format!("{next_num:02} CHORDS"), "Electric Pad"),
                     Category::Lead => (format!("{next_num:02} LEAD"), "Mono Lead"),
                 };
-                self.run_command(Command::AddTrack {
-                    name,
-                    category,
-                    instrument_name: instrument_name.to_string(),
-                });
+                if self
+                    .run_command(Command::AddTrack {
+                        name,
+                        category,
+                        instrument_name: instrument_name.to_string(),
+                    })
+                    .is_some()
+                {
+                    self.sync_audio();
+                }
             }
             Message::DeleteSelectedClip => {
                 if let Some(clip_id) = self.selected_clip_id
@@ -429,16 +549,26 @@ impl App {
                         .is_some()
                 {
                     self.selected_clip_id = None;
+                    self.sync_audio();
                 }
             }
             Message::ToggleMute(track_id) => {
-                self.run_command(Command::ToggleMute { track_id });
+                if self.run_command(Command::ToggleMute { track_id }).is_some() {
+                    self.sync_audio();
+                }
             }
             Message::ToggleSolo(track_id) => {
-                self.run_command(Command::ToggleSolo { track_id });
+                if self.run_command(Command::ToggleSolo { track_id }).is_some() {
+                    self.sync_audio();
+                }
             }
             Message::SetTrackVolume(track_id, volume) => {
-                self.run_command(Command::SetTrackVolume { track_id, volume });
+                if self
+                    .run_command(Command::SetTrackVolume { track_id, volume })
+                    .is_some()
+                {
+                    self.sync_audio();
+                }
             }
             Message::ToggleStep(step) => {
                 let pitch = self
@@ -446,15 +576,24 @@ impl App {
                     .pattern(self.selected_pattern_id)
                     .map(|p| p.category.default_pitch())
                     .unwrap_or(60);
-                self.run_command(Command::TogglePatternStep {
-                    pattern_id: self.selected_pattern_id.0,
-                    step,
-                    pitch,
-                });
+                if self
+                    .run_command(Command::TogglePatternStep {
+                        pattern_id: self.selected_pattern_id.0,
+                        step,
+                        pitch,
+                    })
+                    .is_some()
+                {
+                    self.sync_audio();
+                }
             }
             Message::Timeline(event) => match event {
                 TimelineEvent::SeekBeat(beat) => {
-                    self.run_command(Command::SeekBeat(beat));
+                    if self.run_command(Command::SeekBeat(beat)).is_some()
+                        && let Some(engine) = &mut self.audio_engine
+                    {
+                        engine.seek_beat(self.project.playhead_beats);
+                    }
                 }
                 TimelineEvent::SelectClip(clip_id) => {
                     self.selected_clip_id = Some(clip_id);
@@ -475,6 +614,7 @@ impl App {
                         })
                     {
                         self.selected_clip_id = Some(new_id);
+                        self.sync_audio();
                     }
                 }
                 TimelineEvent::DropLibraryPattern {
@@ -492,6 +632,7 @@ impl App {
                     {
                         self.selected_clip_id = Some(new_id);
                         self.selected_pattern_id = pattern_id;
+                        self.sync_audio();
                     }
                 }
                 TimelineEvent::MoveClip {
@@ -508,15 +649,18 @@ impl App {
                         .is_some()
                     {
                         self.selected_clip_id = Some(clip_id);
+                        self.sync_audio();
                     }
                 }
                 TimelineEvent::RemoveClip(clip_id) => {
                     if self
                         .run_command(Command::RemoveClip { clip_id: clip_id.0 })
                         .is_some()
-                        && self.selected_clip_id == Some(clip_id)
                     {
-                        self.selected_clip_id = None;
+                        if self.selected_clip_id == Some(clip_id) {
+                            self.selected_clip_id = None;
+                        }
+                        self.sync_audio();
                     }
                 }
                 TimelineEvent::CancelLibraryDrag => {
@@ -524,14 +668,26 @@ impl App {
                 }
             },
             Message::Tick(now) => {
-                let dt = self
-                    .last_tick
-                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.25))
-                    .unwrap_or(0.016);
-                self.last_tick = Some(now);
-                self.run_command(Command::AdvancePlayhead { delta_seconds: dt });
-                if !self.project.is_playing {
-                    self.last_tick = None;
+                if let Some(engine) = &mut self.audio_engine {
+                    let clock = engine.clock();
+                    self.project.playhead_beats = clock.playhead_beats();
+                    self.project.is_playing = clock.is_playing();
+                    engine.collect_garbage();
+                    self.last_tick = if self.project.is_playing {
+                        Some(now)
+                    } else {
+                        None
+                    };
+                } else {
+                    let dt = self
+                        .last_tick
+                        .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.25))
+                        .unwrap_or(0.016);
+                    self.last_tick = Some(now);
+                    self.run_command(Command::AdvancePlayhead { delta_seconds: dt });
+                    if !self.project.is_playing {
+                        self.last_tick = None;
+                    }
                 }
             }
         }
@@ -693,7 +849,7 @@ impl App {
         .spacing(4)
         .align_y(alignment::Vertical::Center);
 
-        let sf_options: Vec<String> = SOUNDFONTS.iter().map(|s| (*s).to_string()).collect();
+        let sf_options: Vec<String> = self.soundfont_options.clone();
         let sf_picker = row![
             text("SF2")
                 .size(10)
@@ -798,18 +954,23 @@ impl App {
         .align_y(alignment::Vertical::Center);
 
         if let Some(status) = &self.export_status {
+            let status_color = if self.export_is_error {
+                theme::DANGER
+            } else {
+                theme::ACCENT_PLAY
+            };
             strip = strip.push(
                 text(status.clone())
                     .size(10)
                     .font(Font::MONOSPACE)
-                    .color(theme::ACCENT_PLAY),
+                    .color(status_color),
             );
         }
 
         let export_now_btn = button(text("[ EXPORT NOW ]").size(10).font(Font::MONOSPACE))
             .padding([4, 10])
             .style(theme::transport_button(true, theme::ACCENT_PLAY))
-            .on_press(Message::RunMockExport);
+            .on_press(Message::RunExport);
 
         let close_btn = button(text("[ × ]").size(10).font(Font::MONOSPACE))
             .padding([4, 8])
@@ -1422,8 +1583,27 @@ impl App {
                     .size(10)
                     .font(Font::MONOSPACE)
                     .color(theme::DANGER)
+            } else if let Some(engine) = &self.audio_engine {
+                let sr = engine.sample_rate();
+                let rate_label = if sr.is_multiple_of(1000) {
+                    format!("{}kHz", sr / 1000)
+                } else {
+                    format!("{:.1}kHz", sr as f32 / 1000.0)
+                };
+                text(format!(
+                    "AUDIO: {} · {rate_label}",
+                    self.project.soundfont_name.to_uppercase()
+                ))
+                .size(10)
+                .font(Font::MONOSPACE)
+                .color(theme::ACCENT_PLAY)
+            } else if let Some(err) = &self.audio_init_error {
+                text(format!("AUDIO UNAVAILABLE: {err}"))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(theme::DANGER)
             } else {
-                text("AUDIO: MOCK (NO OUTPUT)")
+                text("AUDIO: OFFLINE")
                     .size(10)
                     .font(Font::MONOSPACE)
                     .color(theme::ACCENT_SOLO)

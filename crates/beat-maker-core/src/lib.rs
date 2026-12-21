@@ -1,6 +1,15 @@
+pub mod audio;
 pub mod command;
 pub mod model;
 
+#[cfg(feature = "audio-output")]
+pub use audio::{AudioEngine, TransportClock};
+pub use audio::{
+    AudioError, AudioSnapshot, BUILTIN_SYNTH_NAME, ExportReport, FallbackSynth, RenderEngine,
+    ScheduledNote, SynthBackend, category_channel, configure_gm_soundfont, default_gm_program,
+    default_note_duration_beats, discover_soundfonts, export_project_json, export_wav,
+    load_soundfont_synth,
+};
 pub use command::{Command, CommandOutcome, CoreError};
 pub use model::{
     BEATS_PER_BAR, Category, ClipId, DEFAULT_STEPS_PER_BAR, LoopPattern, MAX_BPM, MIN_BPM,
@@ -18,7 +27,7 @@ mod tests {
         assert_eq!(state.total_bars, 16);
         assert!(state.loop_enabled);
         assert!(!state.is_playing);
-        assert_eq!(state.soundfont_name, "GM_Standard.sf2");
+        assert_eq!(state.soundfont_name, BUILTIN_SYNTH_NAME);
         assert_eq!(state.tracks.len(), 4);
         assert_eq!(state.patterns.len(), 8);
         assert_eq!(state.next_track_id, 5);
@@ -593,5 +602,198 @@ mod tests {
                 total_bars: 16,
             })
         ));
+    }
+
+    #[test]
+    fn audio_snapshot_respects_mute_solo_and_sorts() {
+        let mut state = ProjectState::demo_preset();
+        let full = AudioSnapshot::from_project(&state);
+        assert!(!full.notes.is_empty());
+        for pair in full.notes.windows(2) {
+            assert!(
+                pair[0].beat_pos <= pair[1].beat_pos,
+                "snapshot notes must be sorted by beat_pos"
+            );
+        }
+
+        // Mute track 1 (Drums) -> no notes on channel 9 from track 1 (track 2 is also Drums).
+        state.apply(Command::ToggleMute { track_id: 1 }).unwrap();
+        let muted = AudioSnapshot::from_project(&state);
+        assert!(muted.notes.len() < full.notes.len());
+
+        // Solo track 3 (Bass) -> only channel 0 notes remain.
+        state.apply(Command::ToggleSolo { track_id: 3 }).unwrap();
+        let soloed = AudioSnapshot::from_project(&state);
+        assert!(!soloed.notes.is_empty());
+        assert!(soloed.notes.iter().all(|n| n.channel == 0));
+    }
+
+    #[test]
+    fn audio_snapshot_clamps_clip_at_timeline_end() {
+        let mut state = ProjectState::demo_preset();
+        state.clips.clear();
+        // Place 2-bar Chords pattern 6 at bar 15 -> clamped to length_bars == 1.
+        state
+            .apply(Command::PlaceClip {
+                track_id: 4,
+                pattern_id: 6,
+                start_bar: 15,
+            })
+            .unwrap();
+        let snap = AudioSnapshot::from_project(&state);
+        assert!(!snap.notes.is_empty());
+        let total_beats = snap.total_beats();
+        assert!(snap.notes.iter().all(|n| n.beat_pos < total_beats));
+        assert!(snap.notes.iter().all(|n| n.beat_pos >= 60.0));
+    }
+
+    #[test]
+    fn fallback_synth_renders_all_categories_within_bounds() {
+        let sample_rate = 44_100;
+        let test_cases = [
+            (Category::Drums, 36), // Kick
+            (Category::Drums, 38), // Snare
+            (Category::Drums, 42), // Closed Hat
+            (Category::Drums, 46), // Open Hat
+            (Category::Drums, 39), // Clap
+            (Category::Bass, 36),
+            (Category::Chords, 60),
+            (Category::Lead, 72),
+        ];
+
+        for (category, pitch) in test_cases {
+            let mut synth = FallbackSynth::new(sample_rate);
+            synth.note_on(category, pitch, 110, 0.9);
+            let mut left = vec![0.0_f32; 4096];
+            let mut right = vec![0.0_f32; 4096];
+            synth.render(&mut left, &mut right);
+
+            let peak = left
+                .iter()
+                .chain(right.iter())
+                .fold(0.0_f32, |acc, s| acc.max(s.abs()));
+            assert!(
+                peak > 0.01,
+                "expected non-zero audio for {category:?} pitch {pitch}, got peak {peak}"
+            );
+            assert!(
+                peak <= 1.0,
+                "expected peak <= 1.0 for {category:?} pitch {pitch}, got peak {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_engine_plays_stops_and_loops() {
+        let sample_rate = 22_050;
+        let mut project = ProjectState::demo_preset();
+        project.total_bars = 1; // 4 beats = 2 seconds at 120 BPM
+        project.loop_enabled = false;
+        project.clips.retain(|c| c.start_bar == 0);
+
+        let snap = AudioSnapshot::from_project(&project);
+        let mut engine = RenderEngine::new(
+            sample_rate,
+            snap,
+            SynthBackend::Fallback(FallbackSynth::new(sample_rate)),
+        );
+        engine.set_playing(true);
+
+        let mut left = vec![0.0_f32; 1024];
+        let mut right = vec![0.0_f32; 1024];
+        let mut peak = 0.0_f32;
+
+        // Render 2.5 seconds -> should finish and stop at beat 4.0.
+        for _ in 0..60 {
+            engine.render_block(&mut left, &mut right);
+            for s in left.iter().chain(right.iter()) {
+                peak = peak.max(s.abs());
+            }
+        }
+
+        assert!(peak > 0.05, "expected non-zero rendered peak, got {peak}");
+        assert!(peak <= 1.0, "expected peak <= 1.0, got {peak}");
+        assert!(!engine.is_playing());
+        assert!((engine.playhead_beats() - 4.0).abs() < 1e-6);
+
+        // Now test looping wraps cleanly past 4 beats.
+        let mut loop_snap = AudioSnapshot::from_project(&project);
+        loop_snap.loop_enabled = true;
+        engine.replace_snapshot(Box::new(loop_snap));
+        engine.seek_beat(0.0);
+        engine.set_playing(true);
+
+        for _ in 0..60 {
+            engine.render_block(&mut left, &mut right);
+        }
+        assert!(engine.is_playing());
+        assert!(engine.playhead_beats() >= 0.0 && engine.playhead_beats() < 4.0);
+    }
+
+    #[test]
+    fn export_wav_writes_valid_stereo_16bit_file() {
+        let mut project = ProjectState::demo_preset();
+        project.total_bars = 1;
+        project.clips.retain(|c| c.start_bar == 0);
+
+        let temp_path =
+            std::env::temp_dir().join(format!("beat_maker_test_{}.wav", std::process::id()));
+        let report = export_wav(&project, &temp_path, 22_050, None).unwrap();
+        assert_eq!(report.sample_rate, 22_050);
+        assert!(report.frames > 22_050);
+
+        let mut reader = hound::WavReader::open(&temp_path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, 22_050);
+        assert_eq!(spec.bits_per_sample, 16);
+
+        let max_sample = reader
+            .samples::<i16>()
+            .filter_map(Result::ok)
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_sample > 500,
+            "expected audible WAV samples, got {max_sample}"
+        );
+
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn missing_soundfont_returns_error_without_panic() {
+        let project = ProjectState::demo_preset();
+        let missing_sf2 = std::env::temp_dir().join("does_not_exist_beat_maker_test.sf2");
+        let wav_path =
+            std::env::temp_dir().join(format!("beat_maker_missing_sf2_{}.wav", std::process::id()));
+
+        let err = load_soundfont_synth(&missing_sf2, 44_100).unwrap_err();
+        assert!(matches!(err, AudioError::Io(_)));
+
+        let err = export_wav(&project, &wav_path, 44_100, Some(&missing_sf2)).unwrap_err();
+        assert!(matches!(err, AudioError::Io(_)));
+        assert!(!wav_path.exists());
+    }
+
+    #[test]
+    fn discover_soundfonts_sorts_and_filters_sf2() {
+        let dir =
+            std::env::temp_dir().join(format!("beat_maker_sf_discover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zeta.sf2"), b"fake").unwrap();
+        std::fs::write(dir.join("Alpha.SF2"), b"fake").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"ignore").unwrap();
+
+        let found = discover_soundfonts(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["Alpha.SF2", "zeta.sf2"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

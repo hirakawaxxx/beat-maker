@@ -4,5 +4,8 @@
 .env.*
 *.sf2
 *.sf3
+soundfonts/
+exports/
+*.wav
 *credentials*.json
 *service-account*.json

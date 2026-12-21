@@ -412,7 +412,7 @@ impl ProjectState {
             loop_enabled: true,
             is_playing: false,
             playhead_beats: 0.0,
-            soundfont_name: "GM_Standard.sf2".to_string(),
+            soundfont_name: crate::audio::BUILTIN_SYNTH_NAME.to_string(),
             patterns,
             tracks,
             clips,
