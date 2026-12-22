@@ -1,0 +1,335 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="beat-maker — Pure Rust Audio DAW">
+  <defs>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="1199" height="319" rx="14"/>
+    </clipPath>
+
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14161B"/>
+      <stop offset="52%" stop-color="#111214"/>
+      <stop offset="100%" stop-color="#0D0F12"/>
+    </linearGradient>
+
+    <radialGradient id="glow-cyan" cx="28%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="glow-amber" cx="76%" cy="54%" r="40%">
+      <stop offset="0%" stop-color="#E09F3E" stop-opacity="0.08"/>
+      <stop offset="60%" stop-color="#9B6BFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#111214" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="horizon-fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.04"/>
+    </linearGradient>
+
+    <linearGradient id="wave-cyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#38BDF8" stop-opacity="0.72"/>
+      <stop offset="58%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.05"/>
+    </linearGradient>
+
+    <linearGradient id="wave-slate" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#94A3B8" stop-opacity="0.42"/>
+      <stop offset="72%" stop-color="#94A3B8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="wave-amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E09F3E" stop-opacity="0"/>
+      <stop offset="32%" stop-color="#E09F3E" stop-opacity="0.34"/>
+      <stop offset="70%" stop-color="#E09F3E" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#E09F3E" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="panel-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191C22"/>
+      <stop offset="100%" stop-color="#14161A"/>
+    </linearGradient>
+
+    <filter id="glow-soft" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="2.4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="playhead-glow" x="-800%" y="-10%" width="1700%" height="120%">
+      <feGaussianBlur stdDeviation="2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Base dark canvas & ambient lighting -->
+    <rect x="0" y="0" width="1200" height="320" fill="url(#bg-grad)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glow-cyan)"/>
+    <rect x="0" y="0" width="1200" height="320" fill="url(#glow-amber)"/>
+
+    <!-- Subtle top hairline highlight -->
+    <line x1="14" y1="1.5" x2="1186" y2="1.5" stroke="#2A2E37" stroke-opacity="0.7" stroke-width="1"/>
+
+    <!-- Perspective 3D wireframe grid (echoing wgpu visualizer) -->
+    <g stroke="#2A2E37" stroke-width="1" fill="none">
+      <!-- Horizon line -->
+      <line x1="0" y1="176" x2="1200" y2="176" stroke="#38BDF8" stroke-opacity="0.14"/>
+      <!-- Horizontal receding lines -->
+      <line x1="0" y1="184" x2="1200" y2="184" stroke-opacity="0.32"/>
+      <line x1="0" y1="196" x2="1200" y2="196" stroke-opacity="0.38"/>
+      <line x1="0" y1="212" x2="1200" y2="212" stroke-opacity="0.44"/>
+      <line x1="0" y1="234" x2="1200" y2="234" stroke-opacity="0.50"/>
+      <line x1="0" y1="262" x2="1200" y2="262" stroke-opacity="0.56"/>
+      <line x1="0" y1="296" x2="1200" y2="296" stroke-opacity="0.62"/>
+      <!-- Perspective meridians toward vanishing point (620, 146) -->
+      <line x1="620" y1="176" x2="620" y2="320" stroke-opacity="0.46"/>
+      <line x1="575" y1="176" x2="470" y2="320" stroke-opacity="0.44"/>
+      <line x1="530" y1="176" x2="310" y2="320" stroke-opacity="0.42"/>
+      <line x1="485" y1="176" x2="135" y2="320" stroke-opacity="0.38"/>
+      <line x1="440" y1="176" x2="-45" y2="320" stroke-opacity="0.34"/>
+      <line x1="395" y1="176" x2="-230" y2="320" stroke-opacity="0.28"/>
+      <line x1="665" y1="176" x2="770" y2="320" stroke-opacity="0.44"/>
+      <line x1="710" y1="176" x2="930" y2="320" stroke-opacity="0.42"/>
+      <line x1="755" y1="176" x2="1105" y2="320" stroke-opacity="0.38"/>
+      <line x1="800" y1="176" x2="1285" y2="320" stroke-opacity="0.34"/>
+      <line x1="845" y1="176" x2="1470" y2="320" stroke-opacity="0.28"/>
+    </g>
+
+    <!-- Upper faint technical dot grid -->
+    <g fill="#2A2E37" opacity="0.55">
+      <circle cx="80" cy="40" r="1"/><circle cx="160" cy="40" r="1"/><circle cx="240" cy="40" r="1"/>
+      <circle cx="320" cy="40" r="1"/><circle cx="400" cy="40" r="1"/><circle cx="480" cy="40" r="1"/>
+      <circle cx="560" cy="40" r="1"/><circle cx="640" cy="40" r="1"/>
+      <circle cx="560" cy="96" r="1"/><circle cx="600" cy="96" r="1"/>
+      <circle cx="520" cy="136" r="1"/><circle cx="560" cy="136" r="1"/><circle cx="600" cy="136" r="1"/>
+    </g>
+
+    <!-- Oscillographic waveform curves -->
+    <g fill="none">
+      <!-- Subtle amber harmonic -->
+      <path d="M 0 218 C 90 198, 150 242, 240 220 C 330 198, 390 170, 480 202 C 570 234, 650 186, 740 212 C 830 238, 920 192, 1020 210 C 1100 224, 1150 202, 1200 208"
+            stroke="url(#wave-amber)" stroke-width="1.2"/>
+      <!-- Slate secondary trace -->
+      <path d="M 0 206 C 75 224, 145 184, 235 204 C 325 224, 405 162, 500 194 C 595 226, 680 176, 780 200 C 880 224, 960 182, 1060 202 C 1125 215, 1168 196, 1200 198"
+            stroke="url(#wave-slate)" stroke-width="1.25"/>
+      <!-- Primary cyan oscilloscope trace with soft glow -->
+      <path d="M 0 210 C 80 180, 145 248, 225 206 C 305 164, 370 232, 460 188 C 545 146, 610 236, 700 196 C 785 158, 860 224, 955 190 C 1040 160, 1120 214, 1200 186"
+            stroke="url(#wave-cyan)" stroke-width="1.75" filter="url(#glow-soft)"/>
+    </g>
+
+    <!-- Geometric micro-square particles -->
+    <g>
+      <rect x="492" y="64" width="4" height="4" fill="#38BDF8" opacity="0.55"/>
+      <rect x="536" y="108" width="3" height="3" fill="#E8ECF2" opacity="0.35"/>
+      <rect x="582" y="82" width="5" height="5" fill="#9B6BFF" opacity="0.40"/>
+      <rect x="614" y="138" width="3" height="3" fill="#38BDF8" opacity="0.65"/>
+      <rect x="448" y="152" width="3" height="3" fill="#E09F3E" opacity="0.45"/>
+      <rect x="374" y="258" width="4" height="4" fill="#38BDF8" opacity="0.38"/>
+      <rect x="422" y="280" width="3" height="3" fill="#34D399" opacity="0.42"/>
+      <rect x="562" y="264" width="4" height="4" fill="#E09F3E" opacity="0.36"/>
+      <rect x="642" y="286" width="3" height="3" fill="#E8ECF2" opacity="0.28"/>
+      <rect x="812" y="282" width="4" height="4" fill="#38BDF8" opacity="0.40"/>
+      <rect x="976" y="288" width="3" height="3" fill="#9B6BFF" opacity="0.42"/>
+      <rect x="1116" y="280" width="4" height="4" fill="#34D399" opacity="0.38"/>
+      <rect x="1164" y="72" width="3" height="3" fill="#38BDF8" opacity="0.40"/>
+      <rect x="1156" y="142" width="4" height="4" fill="#E09F3E" opacity="0.34"/>
+      <rect x="628" y="42" width="3" height="3" fill="#34D399" opacity="0.45"/>
+      <rect x="36" y="272" width="3" height="3" fill="#38BDF8" opacity="0.32"/>
+      <rect x="118" y="290" width="3" height="3" fill="#E8ECF2" opacity="0.20"/>
+    </g>
+
+    <!-- Right-side stylized 4-track mini timeline preview -->
+    <g transform="translate(658, 52)">
+      <!-- Outer timeline frame -->
+      <rect x="0" y="0" width="486" height="214" rx="8" fill="url(#panel-grad)" fill-opacity="0.94" stroke="#2A2E37" stroke-width="1"/>
+      <!-- Header strip / ruler -->
+      <path d="M 0 8 A 8 8 0 0 1 8 0 L 478 0 A 8 8 0 0 1 486 8 L 486 30 L 0 30 Z" fill="#1E2127"/>
+      <line x1="0" y1="30" x2="486" y2="30" stroke="#2A2E37" stroke-width="1"/>
+      <!-- Track label column divider -->
+      <line x1="68" y1="30" x2="68" y2="188" stroke="#2A2E37" stroke-width="1"/>
+      <!-- Bottom status bar divider -->
+      <line x1="0" y1="188" x2="486" y2="188" stroke="#2A2E37" stroke-width="1"/>
+
+      <!-- Ruler header dot & bar numbers -->
+      <text x="16" y="19" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" letter-spacing="1.2">TRACK</text>
+      <text x="76" y="19" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5">1</text>
+      <text x="178" y="19" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5">2</text>
+      <text x="280" y="19" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5">3</text>
+      <text x="382" y="19" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5">4</text>
+
+      <!-- Subtle beat ticks -->
+      <g stroke="#2A2E37" stroke-width="1">
+        <line x1="170" y1="30" x2="170" y2="188"/>
+        <line x1="272" y1="30" x2="272" y2="188"/>
+        <line x1="374" y1="30" x2="374" y2="188"/>
+        <line x1="119" y1="24" x2="119" y2="30"/>
+        <line x1="221" y1="24" x2="221" y2="30"/>
+        <line x1="323" y1="24" x2="323" y2="30"/>
+        <line x1="425" y1="24" x2="425" y2="30"/>
+        <!-- Horizontal track dividers -->
+        <line x1="0" y1="69" x2="486" y2="69" stroke-opacity="0.75"/>
+        <line x1="0" y1="108" x2="486" y2="108" stroke-opacity="0.75"/>
+        <line x1="0" y1="147" x2="486" y2="147" stroke-opacity="0.75"/>
+      </g>
+
+      <!-- Track 1: DRUMS (#E09F3E) -->
+      <rect x="10" y="42" width="4" height="16" rx="1" fill="#E09F3E"/>
+      <text x="20" y="53" fill="#E8ECF2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.8">DRUM</text>
+      <!-- Drum Clips -->
+      <g>
+        <rect x="74" y="38" width="90" height="24" rx="3" fill="#E09F3E" fill-opacity="0.22" stroke="#E09F3E" stroke-width="1"/>
+        <rect x="81" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="97" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.6"/>
+        <rect x="115" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="131" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.75"/>
+        <rect x="147" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+
+        <rect x="176" y="38" width="90" height="24" rx="3" fill="#E09F3E" fill-opacity="0.22" stroke="#E09F3E" stroke-width="1"/>
+        <rect x="183" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="199" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.6"/>
+        <rect x="217" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="233" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.75"/>
+        <rect x="249" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+
+        <rect x="278" y="38" width="196" height="24" rx="3" fill="#E09F3E" fill-opacity="0.18" stroke="#E09F3E" stroke-width="1"/>
+        <rect x="287" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="307" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.65"/>
+        <rect x="327" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="347" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.75"/>
+        <rect x="383" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="403" y="47" width="6" height="6" rx="1" fill="#E09F3E" opacity="0.6"/>
+        <rect x="423" y="47" width="8" height="6" rx="1" fill="#E09F3E"/>
+        <rect x="445" y="47" width="10" height="6" rx="1" fill="#E09F3E"/>
+      </g>
+
+      <!-- Track 2: BASS (#38BDF8) -->
+      <rect x="10" y="81" width="4" height="16" rx="1" fill="#38BDF8"/>
+      <text x="20" y="92" fill="#E8ECF2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.8">BASS</text>
+      <!-- Bass Clips -->
+      <g>
+        <rect x="74" y="77" width="192" height="24" rx="3" fill="#38BDF8" fill-opacity="0.20" stroke="#38BDF8" stroke-width="1"/>
+        <rect x="82" y="88" width="26" height="4" rx="1" fill="#38BDF8"/>
+        <rect x="116" y="85" width="18" height="4" rx="1" fill="#38BDF8" opacity="0.8"/>
+        <rect x="142" y="90" width="22" height="4" rx="1" fill="#38BDF8"/>
+        <rect x="178" y="88" width="28" height="4" rx="1" fill="#38BDF8"/>
+        <rect x="214" y="84" width="20" height="4" rx="1" fill="#38BDF8" opacity="0.8"/>
+        <rect x="240" y="89" width="18" height="4" rx="1" fill="#38BDF8"/>
+
+        <rect x="278" y="77" width="196" height="24" rx="3" fill="#38BDF8" fill-opacity="0.20" stroke="#38BDF8" stroke-width="1"/>
+        <rect x="286" y="87" width="30" height="4" rx="1" fill="#38BDF8"/>
+        <rect x="324" y="90" width="22" height="4" rx="1" fill="#38BDF8" opacity="0.8"/>
+        <rect x="356" y="85" width="26" height="4" rx="1" fill="#38BDF8"/>
+        <rect x="394" y="88" width="24" height="4" rx="1" fill="#38BDF8"/>
+        <rect x="428" y="83" width="34" height="4" rx="1" fill="#38BDF8" opacity="0.9"/>
+      </g>
+
+      <!-- Track 3: CHORDS (#9B6BFF) -->
+      <rect x="10" y="120" width="4" height="16" rx="1" fill="#9B6BFF"/>
+      <text x="20" y="131" fill="#E8ECF2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.8">CHRD</text>
+      <!-- Chord Clips -->
+      <g>
+        <rect x="74" y="116" width="192" height="24" rx="3" fill="#9B6BFF" fill-opacity="0.20" stroke="#9B6BFF" stroke-width="1"/>
+        <rect x="84" y="122" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.9"/>
+        <rect x="84" y="127" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.7"/>
+        <rect x="84" y="132" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.5"/>
+        <rect x="180" y="122" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.9"/>
+        <rect x="180" y="127" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.7"/>
+        <rect x="180" y="132" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.5"/>
+
+        <rect x="378" y="116" width="96" height="24" rx="3" fill="#9B6BFF" fill-opacity="0.22" stroke="#9B6BFF" stroke-width="1"/>
+        <rect x="388" y="122" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.9"/>
+        <rect x="388" y="127" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.7"/>
+        <rect x="388" y="132" width="76" height="2.5" rx="1" fill="#9B6BFF" opacity="0.5"/>
+      </g>
+
+      <!-- Track 4: LEAD (#34D399) -->
+      <rect x="10" y="159" width="4" height="16" rx="1" fill="#34D399"/>
+      <text x="20" y="170" fill="#E8ECF2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.8">LEAD</text>
+      <!-- Lead Clips -->
+      <g>
+        <rect x="176" y="155" width="90" height="24" rx="3" fill="#34D399" fill-opacity="0.20" stroke="#34D399" stroke-width="1"/>
+        <rect x="184" y="168" width="12" height="3" rx="1" fill="#34D399"/>
+        <rect x="200" y="163" width="16" height="3" rx="1" fill="#34D399"/>
+        <rect x="220" y="166" width="14" height="3" rx="1" fill="#34D399"/>
+        <rect x="238" y="161" width="18" height="3" rx="1" fill="#34D399"/>
+
+        <rect x="278" y="155" width="90" height="24" rx="3" fill="#34D399" fill-opacity="0.20" stroke="#34D399" stroke-width="1"/>
+        <rect x="286" y="162" width="16" height="3" rx="1" fill="#34D399"/>
+        <rect x="306" y="167" width="14" height="3" rx="1" fill="#34D399"/>
+        <rect x="324" y="163" width="18" height="3" rx="1" fill="#34D399"/>
+        <rect x="346" y="169" width="14" height="3" rx="1" fill="#34D399"/>
+
+        <rect x="378" y="155" width="96" height="24" rx="3" fill="#34D399" fill-opacity="0.22" stroke="#34D399" stroke-width="1"/>
+        <rect x="386" y="165" width="14" height="3" rx="1" fill="#34D399"/>
+        <rect x="404" y="160" width="20" height="3" rx="1" fill="#34D399"/>
+        <rect x="428" y="164" width="16" height="3" rx="1" fill="#34D399"/>
+        <rect x="448" y="168" width="18" height="3" rx="1" fill="#34D399"/>
+      </g>
+
+      <!-- Bottom telemetry strip -->
+      <circle cx="15" cy="201" r="2.8" fill="#34D399"/>
+      <text x="25" y="204.5" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" letter-spacing="0.9">120 BPM  ·  4/4  ·  4 BARS  ·  SF2 / BUILT-IN SYNTH</text>
+      <text x="415" y="204.5" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" letter-spacing="0.8">WGPU 3D</text>
+
+      <!-- Vertical playhead (#F05454) with triangular cap -->
+      <line x1="236" y1="8" x2="236" y2="188" stroke="#F05454" stroke-width="1.8" filter="url(#playhead-glow)"/>
+      <polygon points="229,0 243,0 236,10" fill="#F05454"/>
+    </g>
+
+    <!-- Left-side typography & hardware accents -->
+    <g transform="translate(56, 0)">
+      <!-- Pill tag -->
+      <rect x="0" y="52" width="268" height="24" rx="12" fill="#17191D" stroke="#2A2E37" stroke-width="1"/>
+      <circle cx="14" cy="64" r="3.5" fill="#38BDF8"/>
+      <text x="26" y="67.5" fill="#E8ECF2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.4">v0.1.0  ·  PURE RUST AUDIO DAW</text>
+
+      <!-- Main Title -->
+      <text x="-2" y="152" fill="#E8ECF2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="68" font-weight="800" letter-spacing="4">BEAT-MAKER</text>
+
+      <!-- Subtitle -->
+      <text x="2" y="188" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" letter-spacing="0.4">Loop-based Beat Maker · SoundFont Engine · Dual AI (MCP + Gemini)</text>
+
+      <!-- Subtle accent bar / 16-step pad motif -->
+      <g transform="translate(2, 224)">
+        <!-- Group 1 (Beats 1-4) -->
+        <rect x="0" y="0" width="16" height="8" rx="1.5" fill="#E09F3E"/>
+        <rect x="20" y="0" width="16" height="8" rx="1.5" fill="#1E2127" stroke="#2A2E37"/>
+        <rect x="40" y="0" width="16" height="8" rx="1.5" fill="#E09F3E" opacity="0.6"/>
+        <rect x="60" y="0" width="16" height="8" rx="1.5" fill="#1E2127" stroke="#2A2E37"/>
+
+        <!-- Group 2 (Beats 5-8) -->
+        <rect x="86" y="0" width="16" height="8" rx="1.5" fill="#38BDF8"/>
+        <rect x="106" y="0" width="16" height="8" rx="1.5" fill="#38BDF8" opacity="0.45"/>
+        <rect x="126" y="0" width="16" height="8" rx="1.5" fill="#1E2127" stroke="#2A2E37"/>
+        <rect x="146" y="0" width="16" height="8" rx="1.5" fill="#38BDF8" opacity="0.75"/>
+
+        <!-- Group 3 (Beats 9-12) -->
+        <rect x="172" y="0" width="16" height="8" rx="1.5" fill="#9B6BFF"/>
+        <rect x="192" y="0" width="16" height="8" rx="1.5" fill="#F05454"/>
+        <rect x="212" y="0" width="16" height="8" rx="1.5" fill="#1E2127" stroke="#2A2E37"/>
+        <rect x="232" y="0" width="16" height="8" rx="1.5" fill="#9B6BFF" opacity="0.65"/>
+
+        <!-- Group 4 (Beats 13-16) -->
+        <rect x="258" y="0" width="16" height="8" rx="1.5" fill="#34D399"/>
+        <rect x="278" y="0" width="16" height="8" rx="1.5" fill="#1E2127" stroke="#2A2E37"/>
+        <rect x="298" y="0" width="16" height="8" rx="1.5" fill="#34D399" opacity="0.65"/>
+        <rect x="318" y="0" width="16" height="8" rx="1.5" fill="#34D399" opacity="0.35"/>
+
+        <text x="2" y="26" fill="#7E8696" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" letter-spacing="1.6">ICED 0.14  ·  WGPU  ·  CPAL  ·  RUSTYSYNTH  ·  STDIO MCP</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="14" fill="none" stroke="#2A2E37" stroke-width="1"/>
+</svg>
