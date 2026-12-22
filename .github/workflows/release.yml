@@ -24,7 +24,7 @@ jobs:
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux audio and GUI dependencies
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev
@@ -52,7 +52,7 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "dist/$pkg.zip" -Force
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: beat-maker-${{ matrix.target }}
           path: dist/beat-maker-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
@@ -65,7 +65,7 @@ jobs:
       contents: write
     steps:
       - name: Download all release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
