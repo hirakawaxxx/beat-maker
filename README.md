@@ -29,6 +29,10 @@
 
 **beat-maker** は、Rust で構築されたデスクトップ向けループベース・ビートメーカーです。`iced 0.14` によるシャープなハードウェア風 UI、`wgpu` による 3D ビジュアライザー背景、`rustysynth` による SoundFont（`.sf2`）再生とゼロ設定の内蔵フォールバックシンセ、そして **内蔵 Gemini AI** と **外部 MCP サーバー** の 2 系統の AI 受け口を備えています。
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="beat-maker desktop UI screenshot" width="100%" />
+</p>
+
 ## 主な機能
 
 | カテゴリ | 内容 |
