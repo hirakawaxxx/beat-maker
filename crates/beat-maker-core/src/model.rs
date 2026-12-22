@@ -39,6 +39,27 @@ impl Category {
         }
     }
 
+    pub fn as_name(&self) -> &'static str {
+        match self {
+            Category::Drums => "Drums",
+            Category::Bass => "Bass",
+            Category::Chords => "Chords",
+            Category::Lead => "Lead",
+        }
+    }
+
+    pub fn parse_name(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "drums" => Ok(Category::Drums),
+            "bass" => Ok(Category::Bass),
+            "chords" => Ok(Category::Chords),
+            "lead" => Ok(Category::Lead),
+            other => Err(format!(
+                "unknown category '{other}': expected one of Drums, Bass, Chords, Lead"
+            )),
+        }
+    }
+
     /// Restrained functional RGB accent color per category.
     pub fn accent_rgb(self) -> [u8; 3] {
         match self {
@@ -150,9 +171,14 @@ impl ProjectState {
 
     pub fn position_bar_beat(&self) -> (u32, u32) {
         let total = self.total_beats().max(1.0);
-        let beat = self.playhead_beats.clamp(0.0, total).floor() as u32;
         let max_bar = self.total_bars.max(1);
-        let bar = (beat / BEATS_PER_BAR).min(max_bar - 1) + 1;
+        let max_beat_idx = max_bar.saturating_mul(BEATS_PER_BAR).saturating_sub(1);
+        let beat = if self.playhead_beats.is_finite() {
+            (self.playhead_beats.clamp(0.0, total).floor() as u32).min(max_beat_idx)
+        } else {
+            0
+        };
+        let bar = (beat / BEATS_PER_BAR) + 1;
         let beat_in_bar = (beat % BEATS_PER_BAR) + 1;
         (bar, beat_in_bar)
     }

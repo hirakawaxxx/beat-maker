@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::model::ProjectState;
+use crate::model::{MAX_BPM, MIN_BPM, ProjectState};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -45,10 +45,37 @@ impl From<serde_json::Error> for PersistenceError {
     }
 }
 
-/// Loads and deserializes a `ProjectState` from a JSON file.
+/// Loads and deserializes a `ProjectState` from a JSON file, normalizing BPM
+/// bounds and repairing stale `next_*_id` counters.
 pub fn load_project_json(path: &Path) -> Result<ProjectState, PersistenceError> {
     let raw = fs::read_to_string(path)?;
-    let project = serde_json::from_str(&raw)?;
+    let mut project: ProjectState = serde_json::from_str(&raw)?;
+    project.bpm = project.bpm.clamp(MIN_BPM, MAX_BPM);
+
+    let min_track_id = project
+        .tracks
+        .iter()
+        .map(|t| t.id.0)
+        .max()
+        .map_or(1, |id| id.saturating_add(1).max(1));
+    project.next_track_id = project.next_track_id.max(min_track_id);
+
+    let min_pattern_id = project
+        .patterns
+        .iter()
+        .map(|p| p.id.0)
+        .max()
+        .map_or(1, |id| id.saturating_add(1).max(1));
+    project.next_pattern_id = project.next_pattern_id.max(min_pattern_id);
+
+    let min_clip_id = project
+        .clips
+        .iter()
+        .map(|c| c.id.0)
+        .max()
+        .map_or(1, |id| id.saturating_add(1).max(1));
+    project.next_clip_id = project.next_clip_id.max(min_clip_id);
+
     Ok(project)
 }
 
@@ -164,6 +191,35 @@ mod tests {
         fs::write(&corrupt, "{ not valid json").unwrap();
         let err = load_project_json(&corrupt).unwrap_err();
         assert!(matches!(err, PersistenceError::Json(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_project_json_repairs_stale_next_ids_and_clamps_bpm() {
+        let dir = unique_test_dir("repair");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hand_edited.json");
+
+        let mut project = ProjectState::demo_preset();
+        project.bpm = 0;
+        project.next_track_id = 1;
+        project.next_pattern_id = 0;
+        project.next_clip_id = 2;
+
+        save_project_json_atomic(&project, &path).unwrap();
+        let loaded = load_project_json(&path).unwrap();
+        assert_eq!(loaded.bpm, MIN_BPM);
+        assert_eq!(loaded.next_track_id, 5);
+        assert_eq!(loaded.next_pattern_id, 9);
+        assert_eq!(loaded.next_clip_id, 27);
+
+        // Also clamp above MAX_BPM.
+        project.bpm = 999;
+        save_project_json_atomic(&project, &path).unwrap();
+        let loaded_high = load_project_json(&path).unwrap();
+        assert_eq!(loaded_high.bpm, MAX_BPM);
 
         let _ = fs::remove_dir_all(&dir);
     }

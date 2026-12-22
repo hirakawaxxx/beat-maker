@@ -1,16 +1,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 
-use crate::audio::AudioError;
 use crate::audio::fallback_synth::FallbackSynth;
 use crate::audio::renderer::{RenderEngine, SynthBackend, load_soundfont_synth};
 use crate::audio::snapshot::AudioSnapshot;
-use crate::model::ProjectState;
+use crate::audio::{AudioError, float_to_i16};
+use crate::model::{MAX_BPM, MIN_BPM, ProjectState};
 
 const EXPORT_CHUNK_FRAMES: usize = 1024;
 const TAIL_SECONDS: f64 = 0.5;
+const MIN_SAMPLE_RATE: u32 = 8_000;
+
+static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Metadata about a completed offline WAV export.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,14 +25,15 @@ pub struct ExportReport {
     pub duration_seconds: f64,
 }
 
-/// Renders the full project timeline plus a short release tail to a 16-bit PCM stereo WAV file.
+/// Renders the full project timeline plus a short release tail to a 16-bit PCM stereo WAV file,
+/// writing atomically via a sibling temporary file and rename.
 pub fn export_wav(
     project: &ProjectState,
     path: &Path,
     sample_rate: u32,
     soundfont_path: Option<&Path>,
 ) -> Result<ExportReport, AudioError> {
-    if sample_rate == 0 {
+    if sample_rate < MIN_SAMPLE_RATE {
         return Err(AudioError::InvalidSampleRate(sample_rate));
     }
 
@@ -37,16 +42,19 @@ pub fn export_wav(
         None => SynthBackend::Fallback(FallbackSynth::new(sample_rate)),
     };
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
 
     let mut snapshot = AudioSnapshot::from_project(project);
+    snapshot.bpm = snapshot.bpm.clamp(MIN_BPM, MAX_BPM);
     snapshot.loop_enabled = false;
     let total_beats = snapshot.total_beats();
-    let bpm = f64::from(snapshot.bpm.max(1));
+    let bpm = f64::from(snapshot.bpm);
     let body_seconds = total_beats * (60.0 / bpm);
     let total_seconds = body_seconds + TAIL_SECONDS;
     let total_frames = (total_seconds * f64::from(sample_rate)).ceil() as u64;
@@ -61,32 +69,49 @@ pub fn export_wav(
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
-    let mut writer = WavWriter::create(path, spec).map_err(|e| AudioError::Wav(e.to_string()))?;
 
-    let mut left = vec![0.0_f32; EXPORT_CHUNK_FRAMES];
-    let mut right = vec![0.0_f32; EXPORT_CHUNK_FRAMES];
-    let mut written: u64 = 0;
+    let tmp_path = unique_temp_wav_path(parent);
+    let write_result = (|| -> Result<u64, AudioError> {
+        let mut writer =
+            WavWriter::create(&tmp_path, spec).map_err(|e| AudioError::Wav(e.to_string()))?;
 
-    while written < total_frames {
-        let chunk = ((total_frames - written) as usize).min(EXPORT_CHUNK_FRAMES);
-        engine.render_block(&mut left[..chunk], &mut right[..chunk]);
+        let mut left = vec![0.0_f32; EXPORT_CHUNK_FRAMES];
+        let mut right = vec![0.0_f32; EXPORT_CHUNK_FRAMES];
+        let mut written: u64 = 0;
 
-        for i in 0..chunk {
-            let l = (left[i].clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-            let r = (right[i].clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-            writer
-                .write_sample(l)
-                .map_err(|e| AudioError::Wav(e.to_string()))?;
-            writer
-                .write_sample(r)
-                .map_err(|e| AudioError::Wav(e.to_string()))?;
+        while written < total_frames {
+            let chunk = ((total_frames - written) as usize).min(EXPORT_CHUNK_FRAMES);
+            engine.render_block(&mut left[..chunk], &mut right[..chunk]);
+
+            for i in 0..chunk {
+                writer
+                    .write_sample(float_to_i16(left[i]))
+                    .map_err(|e| AudioError::Wav(e.to_string()))?;
+                writer
+                    .write_sample(float_to_i16(right[i]))
+                    .map_err(|e| AudioError::Wav(e.to_string()))?;
+            }
+            written += chunk as u64;
         }
-        written += chunk as u64;
-    }
 
-    writer
-        .finalize()
-        .map_err(|e| AudioError::Wav(e.to_string()))?;
+        writer
+            .finalize()
+            .map_err(|e| AudioError::Wav(e.to_string()))?;
+        Ok(written)
+    })();
+
+    let written = match write_result {
+        Ok(frames) => frames,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AudioError::Io(err));
+    }
 
     Ok(ExportReport {
         path: path.to_path_buf(),
@@ -96,15 +121,8 @@ pub fn export_wav(
     })
 }
 
-/// Serializes the full `ProjectState` as pretty-printed JSON.
-pub fn export_project_json(project: &ProjectState, path: &Path) -> Result<(), AudioError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let json =
-        serde_json::to_string_pretty(project).map_err(|e| AudioError::Json(e.to_string()))?;
-    fs::write(path, json)?;
-    Ok(())
+fn unique_temp_wav_path(dir: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".beat-maker-export-{pid}-{seq}.wav"))
 }

@@ -1,4 +1,4 @@
-use crate::model::{BEATS_PER_BAR, Category, ProjectState};
+use crate::model::{BEATS_PER_BAR, Category, LoopPattern, MAX_BPM, MIN_BPM, ProjectState};
 
 /// A single note event flattened onto the project beat timeline.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,15 +53,6 @@ pub fn default_note_duration_beats(category: Category) -> f64 {
 }
 
 impl AudioSnapshot {
-    pub fn empty(bpm: u16, total_bars: u32, loop_enabled: bool) -> Self {
-        Self {
-            bpm,
-            total_bars,
-            loop_enabled,
-            notes: Vec::new(),
-        }
-    }
-
     pub fn total_beats(&self) -> f64 {
         f64::from(self.total_bars) * f64::from(BEATS_PER_BAR)
     }
@@ -135,9 +126,52 @@ impl AudioSnapshot {
         });
 
         Self {
-            bpm: project.bpm,
+            bpm: project.bpm.clamp(MIN_BPM, MAX_BPM),
             total_bars: project.total_bars,
             loop_enabled: project.loop_enabled,
+            notes,
+        }
+    }
+
+    /// Builds a looping single-pattern preview snapshot for library auditioning.
+    pub fn from_pattern_preview(pattern: &LoopPattern, bpm: u16) -> Self {
+        let total_bars = pattern.bars.max(1);
+        let mut notes = Vec::new();
+
+        if pattern.steps_per_bar > 0 {
+            let beats_per_bar = f64::from(BEATS_PER_BAR);
+            let total_beats = f64::from(total_bars) * beats_per_bar;
+            let steps_per_beat = f64::from(pattern.steps_per_bar) / beats_per_bar;
+            let channel = category_channel(pattern.category);
+            let duration_beats = default_note_duration_beats(pattern.category);
+
+            for step_note in &pattern.notes {
+                let beat_pos = f64::from(step_note.step) / steps_per_beat;
+                if beat_pos >= 0.0 && beat_pos < total_beats {
+                    notes.push(ScheduledNote {
+                        beat_pos,
+                        duration_beats,
+                        channel,
+                        category: pattern.category,
+                        pitch: step_note.pitch.min(127),
+                        velocity: step_note.velocity.min(127),
+                        gain: 0.9,
+                    });
+                }
+            }
+
+            notes.sort_by(|a, b| {
+                a.beat_pos
+                    .total_cmp(&b.beat_pos)
+                    .then_with(|| a.channel.cmp(&b.channel))
+                    .then_with(|| a.pitch.cmp(&b.pitch))
+            });
+        }
+
+        Self {
+            bpm: bpm.clamp(MIN_BPM, MAX_BPM),
+            total_bars,
+            loop_enabled: true,
             notes,
         }
     }

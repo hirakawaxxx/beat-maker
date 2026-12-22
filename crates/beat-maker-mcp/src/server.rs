@@ -1,9 +1,11 @@
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use beat_maker_core::{
-    Category, ClipId, Command, CommandOutcome, LoopPattern, PatternId, PlacedClip, ProjectState,
-    StepNote, Track, TrackId, save_project_json_atomic,
+    Category, ClipId, ClipView, Command, CommandOutcome, PatternId, PatternView, PersistenceError,
+    ProjectState, ProjectSummary, StepNote, TrackId, TrackView, load_project_json,
+    save_project_json_atomic,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -11,27 +13,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-fn parse_category(raw: &str) -> Result<Category, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "drums" => Ok(Category::Drums),
-        "bass" => Ok(Category::Bass),
-        "chords" => Ok(Category::Chords),
-        "lead" => Ok(Category::Lead),
-        other => Err(format!(
-            "unknown category '{other}': expected one of Drums, Bass, Chords, Lead"
-        )),
-    }
-}
-
-fn category_name(cat: Category) -> &'static str {
-    match cat {
-        Category::Drums => "Drums",
-        Category::Bass => "Bass",
-        Category::Chords => "Chords",
-        Category::Lead => "Lead",
-    }
-}
+use serde_json::{Value, json};
 
 fn tool_ok(value: &impl Serialize) -> CallToolResult {
     match serde_json::to_string_pretty(value) {
@@ -42,108 +24,6 @@ fn tool_ok(value: &impl Serialize) -> CallToolResult {
 
 fn tool_err(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
-}
-
-#[derive(Debug, Serialize)]
-struct TrackView {
-    id: u32,
-    name: String,
-    category: &'static str,
-    instrument_name: String,
-    muted: bool,
-    solo: bool,
-    volume: f32,
-    audible: bool,
-}
-
-impl TrackView {
-    fn from_track(track: &Track, project: &ProjectState) -> Self {
-        Self {
-            id: track.id.0,
-            name: track.name.clone(),
-            category: category_name(track.category),
-            instrument_name: track.instrument_name.clone(),
-            muted: track.muted,
-            solo: track.solo,
-            volume: track.volume,
-            audible: project.is_track_audible(track.id),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct PatternView {
-    id: u32,
-    name: String,
-    category: &'static str,
-    bars: u32,
-    steps_per_bar: u8,
-    notes: Vec<StepNote>,
-    is_ai_generated: bool,
-}
-
-impl From<&LoopPattern> for PatternView {
-    fn from(pattern: &LoopPattern) -> Self {
-        Self {
-            id: pattern.id.0,
-            name: pattern.name.clone(),
-            category: category_name(pattern.category),
-            bars: pattern.bars,
-            steps_per_bar: pattern.steps_per_bar,
-            notes: pattern.notes.clone(),
-            is_ai_generated: pattern.is_ai_generated,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct ClipView {
-    id: u32,
-    track_id: u32,
-    pattern_id: u32,
-    start_bar: u32,
-    length_bars: u32,
-}
-
-impl From<&PlacedClip> for ClipView {
-    fn from(clip: &PlacedClip) -> Self {
-        Self {
-            id: clip.id.0,
-            track_id: clip.track_id.0,
-            pattern_id: clip.pattern_id.0,
-            start_bar: clip.start_bar,
-            length_bars: clip.length_bars,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectSummary {
-    bpm: u16,
-    total_bars: u32,
-    loop_enabled: bool,
-    soundfont_name: String,
-    tracks: Vec<TrackView>,
-    patterns: Vec<PatternView>,
-    clips: Vec<ClipView>,
-}
-
-impl ProjectSummary {
-    fn from_project(project: &ProjectState) -> Self {
-        Self {
-            bpm: project.bpm,
-            total_bars: project.total_bars,
-            loop_enabled: project.loop_enabled,
-            soundfont_name: project.soundfont_name.clone(),
-            tracks: project
-                .tracks
-                .iter()
-                .map(|t| TrackView::from_track(t, project))
-                .collect(),
-            patterns: project.patterns.iter().map(PatternView::from).collect(),
-            clips: project.clips.iter().map(ClipView::from).collect(),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -194,7 +74,7 @@ pub struct SetTrackMixerInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NoteInput {
-    #[schemars(description = "16th-note step index (0..steps_per_bar).")]
+    #[schemars(description = "16th-note step index (0..steps_per_bar * bars).")]
     pub step: u8,
     #[schemars(description = "MIDI note number (0..=127).")]
     pub pitch: u8,
@@ -269,18 +149,24 @@ impl BeatMakerServer {
         }
     }
 
-    pub fn shared(state: Arc<Mutex<ProjectState>>, project_path: Option<PathBuf>) -> Self {
-        Self {
-            state,
-            project_path,
-            tool_router: Self::tool_router(),
-        }
-    }
-
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ProjectState>, CallToolResult> {
         self.state
             .lock()
             .map_err(|_| tool_err("project state lock is poisoned"))
+    }
+
+    fn reload_if_backed(&self, state: &mut ProjectState) -> Result<(), CallToolResult> {
+        let Some(path) = &self.project_path else {
+            return Ok(());
+        };
+        match load_project_json(path) {
+            Ok(loaded) => {
+                *state = loaded;
+                Ok(())
+            }
+            Err(PersistenceError::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(tool_err(format!("failed to reload project file: {err}"))),
+        }
     }
 
     fn persist_locked(&self, state: &ProjectState) -> Result<(), CallToolResult> {
@@ -294,14 +180,26 @@ impl BeatMakerServer {
     fn apply_and_persist(
         &self,
         command: Command,
-    ) -> Result<(CommandOutcome, ProjectSummary), CallToolResult> {
-        let mut state = self.lock_state()?;
-        let outcome = state
-            .apply(command)
-            .map_err(|err| tool_err(err.to_string()))?;
-        self.persist_locked(&state)?;
-        let summary = ProjectSummary::from_project(&state);
-        Ok((outcome, summary))
+        build_response: impl FnOnce(&ProjectState, CommandOutcome) -> Value,
+    ) -> CallToolResult {
+        let mut state = match self.lock_state() {
+            Ok(guard) => guard,
+            Err(res) => return res,
+        };
+        if let Err(res) = self.reload_if_backed(&mut state) {
+            return res;
+        }
+        let mut candidate = state.clone();
+        let outcome = match candidate.apply(command) {
+            Ok(outcome) => outcome,
+            Err(err) => return tool_err(err.to_string()),
+        };
+        if let Err(res) = self.persist_locked(&candidate) {
+            return res;
+        }
+        let response = build_response(&candidate, outcome);
+        *state = candidate;
+        tool_ok(&response)
     }
 }
 
@@ -311,10 +209,13 @@ impl BeatMakerServer {
         description = "Get the full project state summary including BPM, bars, loop flag, soundfont, tracks (with audibility), patterns, and placed clips."
     )]
     async fn get_project_state(&self) -> Result<CallToolResult, ErrorData> {
-        let state = match self.lock_state() {
+        let mut state = match self.lock_state() {
             Ok(guard) => guard,
             Err(res) => return Ok(res),
         };
+        if let Err(res) = self.reload_if_backed(&mut state) {
+            return Ok(res);
+        }
         Ok(tool_ok(&ProjectSummary::from_project(&state)))
     }
 
@@ -326,31 +227,37 @@ impl BeatMakerServer {
         Parameters(input): Parameters<ListPatternsInput>,
     ) -> Result<CallToolResult, ErrorData> {
         let filter = match input.category.as_deref() {
-            Some(raw) => match parse_category(raw) {
+            Some(raw) => match Category::parse_name(raw) {
                 Ok(cat) => Some(cat),
                 Err(msg) => return Ok(tool_err(msg)),
             },
             None => None,
         };
-        let state = match self.lock_state() {
+        let mut state = match self.lock_state() {
             Ok(guard) => guard,
             Err(res) => return Ok(res),
         };
+        if let Err(res) = self.reload_if_backed(&mut state) {
+            return Ok(res);
+        }
         let patterns: Vec<PatternView> = state
             .patterns
             .iter()
             .filter(|p| filter.is_none_or(|cat| p.category == cat))
-            .map(PatternView::from)
+            .map(PatternView::from_pattern)
             .collect();
         Ok(tool_ok(&patterns))
     }
 
     #[tool(description = "List all tracks along with mixer state and computed audible flag.")]
     async fn list_tracks(&self) -> Result<CallToolResult, ErrorData> {
-        let state = match self.lock_state() {
+        let mut state = match self.lock_state() {
             Ok(guard) => guard,
             Err(res) => return Ok(res),
         };
+        if let Err(res) = self.reload_if_backed(&mut state) {
+            return Ok(res);
+        }
         let tracks: Vec<TrackView> = state
             .tracks
             .iter()
@@ -364,12 +271,15 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<GetPatternInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let state = match self.lock_state() {
+        let mut state = match self.lock_state() {
             Ok(guard) => guard,
             Err(res) => return Ok(res),
         };
+        if let Err(res) = self.reload_if_backed(&mut state) {
+            return Ok(res);
+        }
         match state.pattern(PatternId(input.pattern_id)) {
-            Some(pattern) => Ok(tool_ok(&PatternView::from(pattern))),
+            Some(pattern) => Ok(tool_ok(&PatternView::from_pattern(pattern))),
             None => Ok(tool_err(format!("pattern {} not found", input.pattern_id))),
         }
     }
@@ -379,12 +289,10 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<SetBpmInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.apply_and_persist(Command::SetBpm(input.bpm)) {
-            Ok((_, summary)) => Ok(tool_ok(&serde_json::json!({
-                "bpm": summary.bpm,
-            }))),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::SetBpm(input.bpm),
+            |state, _| json!({ "bpm": state.bpm }),
+        ))
     }
 
     #[tool(description = "Select the active soundfont or built-in synth name.")]
@@ -392,12 +300,10 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<SetSoundFontInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.apply_and_persist(Command::SelectSoundFont(input.name)) {
-            Ok((_, summary)) => Ok(tool_ok(&serde_json::json!({
-                "soundfont_name": summary.soundfont_name,
-            }))),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::SelectSoundFont(input.name),
+            |state, _| json!({ "soundfont_name": state.soundfont_name }),
+        ))
     }
 
     #[tool(
@@ -407,25 +313,27 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<AddTrackInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let category = match parse_category(&input.category) {
+        let category = match Category::parse_name(&input.category) {
             Ok(cat) => cat,
             Err(msg) => return Ok(tool_err(msg)),
         };
-        match self.apply_and_persist(Command::AddTrack {
-            name: input.name,
-            category,
-            instrument_name: input.instrument_name,
-        }) {
-            Ok((CommandOutcome::TrackAdded(tid), summary)) => {
-                let track = summary.tracks.iter().find(|t| t.id == tid.0);
-                Ok(tool_ok(&serde_json::json!({
-                    "track_id": tid.0,
-                    "track": track,
-                })))
-            }
-            Ok((outcome, _)) => Ok(tool_ok(&outcome)),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::AddTrack {
+                name: input.name,
+                category,
+                instrument_name: input.instrument_name,
+            },
+            |state, outcome| match outcome {
+                CommandOutcome::TrackAdded(tid) => {
+                    let track = state.track(tid).map(|t| TrackView::from_track(t, state));
+                    json!({
+                        "track_id": tid.0,
+                        "track": track,
+                    })
+                }
+                other => json!(other),
+            },
+        ))
     }
 
     #[tool(description = "Idempotently update a track's mute, solo, and/or volume settings.")]
@@ -437,6 +345,9 @@ impl BeatMakerServer {
             Ok(guard) => guard,
             Err(res) => return Ok(res),
         };
+        if let Err(res) = self.reload_if_backed(&mut state) {
+            return Ok(res);
+        }
 
         let (current_muted, current_solo) = match state.track(TrackId(input.track_id)) {
             Some(track) => (track.muted, track.solo),
@@ -449,11 +360,12 @@ impl BeatMakerServer {
             return Ok(tool_err(format!("invalid track volume: {volume}")));
         }
 
+        let mut candidate = state.clone();
         let mut changed = false;
         if let Some(muted) = input.muted
             && muted != current_muted
         {
-            if let Err(err) = state.apply(Command::ToggleMute {
+            if let Err(err) = candidate.apply(Command::ToggleMute {
                 track_id: input.track_id,
             }) {
                 return Ok(tool_err(err.to_string()));
@@ -463,7 +375,7 @@ impl BeatMakerServer {
         if let Some(solo) = input.solo
             && solo != current_solo
         {
-            if let Err(err) = state.apply(Command::ToggleSolo {
+            if let Err(err) = candidate.apply(Command::ToggleSolo {
                 track_id: input.track_id,
             }) {
                 return Ok(tool_err(err.to_string()));
@@ -471,7 +383,7 @@ impl BeatMakerServer {
             changed = true;
         }
         if let Some(volume) = input.volume {
-            if let Err(err) = state.apply(Command::SetTrackVolume {
+            if let Err(err) = candidate.apply(Command::SetTrackVolume {
                 track_id: input.track_id,
                 volume,
             }) {
@@ -480,8 +392,11 @@ impl BeatMakerServer {
             changed = true;
         }
 
-        if changed && let Err(res) = self.persist_locked(&state) {
-            return Ok(res);
+        if changed {
+            if let Err(res) = self.persist_locked(&candidate) {
+                return Ok(res);
+            }
+            *state = candidate;
         }
 
         let track_view = state
@@ -495,7 +410,7 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<CreatePatternInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        let category = match parse_category(&input.category) {
+        let category = match Category::parse_name(&input.category) {
             Ok(cat) => cat,
             Err(msg) => return Ok(tool_err(msg)),
         };
@@ -510,23 +425,25 @@ impl BeatMakerServer {
             .collect();
         let is_ai_generated = input.is_ai_generated.unwrap_or(true);
 
-        match self.apply_and_persist(Command::CreatePattern {
-            name: input.name,
-            category,
-            bars: input.bars,
-            notes,
-            is_ai_generated,
-        }) {
-            Ok((CommandOutcome::PatternCreated(pid), summary)) => {
-                let pattern = summary.patterns.iter().find(|p| p.id == pid.0);
-                Ok(tool_ok(&serde_json::json!({
-                    "pattern_id": pid.0,
-                    "pattern": pattern,
-                })))
-            }
-            Ok((outcome, _)) => Ok(tool_ok(&outcome)),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::CreatePattern {
+                name: input.name,
+                category,
+                bars: input.bars,
+                notes,
+                is_ai_generated,
+            },
+            |state, outcome| match outcome {
+                CommandOutcome::PatternCreated(pid) => {
+                    let pattern = state.pattern(pid).map(PatternView::from_pattern);
+                    json!({
+                        "pattern_id": pid.0,
+                        "pattern": pattern,
+                    })
+                }
+                other => json!(other),
+            },
+        ))
     }
 
     #[tool(description = "Toggle a 16th-note step on or off inside a pattern.")]
@@ -534,21 +451,22 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<TogglePatternStepInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.apply_and_persist(Command::TogglePatternStep {
-            pattern_id: input.pattern_id,
-            step: input.step,
-            pitch: input.pitch,
-        }) {
-            Ok((CommandOutcome::StepToggled { pattern_id, active }, _)) => {
-                Ok(tool_ok(&serde_json::json!({
+        let step = input.step;
+        Ok(self.apply_and_persist(
+            Command::TogglePatternStep {
+                pattern_id: input.pattern_id,
+                step,
+                pitch: input.pitch,
+            },
+            |_, outcome| match outcome {
+                CommandOutcome::StepToggled { pattern_id, active } => json!({
                     "pattern_id": pattern_id.0,
-                    "step": input.step,
+                    "step": step,
                     "active": active,
-                })))
-            }
-            Ok((outcome, _)) => Ok(tool_ok(&outcome)),
-            Err(res) => Ok(res),
-        }
+                }),
+                other => json!(other),
+            },
+        ))
     }
 
     #[tool(
@@ -558,21 +476,23 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<PlaceClipInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.apply_and_persist(Command::PlaceClip {
-            track_id: input.track_id,
-            pattern_id: input.pattern_id,
-            start_bar: input.start_bar,
-        }) {
-            Ok((CommandOutcome::ClipPlaced(cid), summary)) => {
-                let clip = summary.clips.iter().find(|c| c.id == cid.0);
-                Ok(tool_ok(&serde_json::json!({
-                    "clip_id": cid.0,
-                    "clip": clip,
-                })))
-            }
-            Ok((outcome, _)) => Ok(tool_ok(&outcome)),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::PlaceClip {
+                track_id: input.track_id,
+                pattern_id: input.pattern_id,
+                start_bar: input.start_bar,
+            },
+            |state, outcome| match outcome {
+                CommandOutcome::ClipPlaced(cid) => {
+                    let clip = state.clip(cid).map(ClipView::from_clip);
+                    json!({
+                        "clip_id": cid.0,
+                        "clip": clip,
+                    })
+                }
+                other => json!(other),
+            },
+        ))
     }
 
     #[tool(description = "Move an existing clip to a target track and 0-based start bar.")]
@@ -580,21 +500,23 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<MoveClipInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.apply_and_persist(Command::MoveClip {
-            clip_id: ClipId(input.clip_id),
-            target_track_id: TrackId(input.target_track_id),
-            target_start_bar: input.target_start_bar,
-        }) {
-            Ok((CommandOutcome::ClipMoved(cid), summary)) => {
-                let clip = summary.clips.iter().find(|c| c.id == cid.0);
-                Ok(tool_ok(&serde_json::json!({
-                    "clip_id": cid.0,
-                    "clip": clip,
-                })))
-            }
-            Ok((outcome, _)) => Ok(tool_ok(&outcome)),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::MoveClip {
+                clip_id: ClipId(input.clip_id),
+                target_track_id: TrackId(input.target_track_id),
+                target_start_bar: input.target_start_bar,
+            },
+            |state, outcome| match outcome {
+                CommandOutcome::ClipMoved(cid) => {
+                    let clip = state.clip(cid).map(ClipView::from_clip);
+                    json!({
+                        "clip_id": cid.0,
+                        "clip": clip,
+                    })
+                }
+                other => json!(other),
+            },
+        ))
     }
 
     #[tool(description = "Remove a clip from the timeline by clip ID.")]
@@ -602,15 +524,17 @@ impl BeatMakerServer {
         &self,
         Parameters(input): Parameters<RemoveClipInput>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.apply_and_persist(Command::RemoveClip {
-            clip_id: input.clip_id,
-        }) {
-            Ok((CommandOutcome::ClipRemoved(cid), _)) => Ok(tool_ok(&serde_json::json!({
-                "removed_clip_id": cid.0,
-            }))),
-            Ok((outcome, _)) => Ok(tool_ok(&outcome)),
-            Err(res) => Ok(res),
-        }
+        Ok(self.apply_and_persist(
+            Command::RemoveClip {
+                clip_id: input.clip_id,
+            },
+            |_, outcome| match outcome {
+                CommandOutcome::ClipRemoved(cid) => json!({
+                    "removed_clip_id": cid.0,
+                }),
+                other => json!(other),
+            },
+        ))
     }
 }
 
@@ -625,5 +549,45 @@ impl ServerHandler for BeatMakerServer {
             .with_instructions(
                 "Beat Maker MCP server for reading and editing patterns, tracks, mixer state, and timeline clips.",
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn persist_failure_rolls_back_in_memory_state() {
+        let dir =
+            std::env::temp_dir().join(format!("beat_maker_mcp_rollback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Point project_path at a directory so atomic rename fails.
+        let server = BeatMakerServer::new(ProjectState::demo_preset(), Some(dir.clone()));
+
+        let bpm_res =
+            server.apply_and_persist(Command::SetBpm(148), |s, _| json!({ "bpm": s.bpm }));
+        assert_eq!(bpm_res.is_error, Some(true));
+        assert_eq!(server.state.lock().unwrap().bpm, 120);
+
+        let mixer_res = server
+            .set_track_mixer(Parameters(SetTrackMixerInput {
+                track_id: 1,
+                muted: Some(true),
+                solo: Some(true),
+                volume: Some(0.25),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mixer_res.is_error, Some(true));
+        let guard = server.state.lock().unwrap();
+        let track1 = guard.track(TrackId(1)).unwrap();
+        assert!(!track1.muted);
+        assert!(!track1.solo);
+        assert!((track1.volume - 0.85).abs() < f32::EPSILON);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

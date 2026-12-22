@@ -1,33 +1,33 @@
+mod ai;
+mod chat;
+mod settings;
+mod sync;
 mod theme;
 mod timeline;
 mod visualizer;
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use beat_maker_core::{
     AudioEngine, BUILTIN_SYNTH_NAME, Category, ClipId, Command, CommandOutcome,
-    DEFAULT_STEPS_PER_BAR, MAX_BPM, MIN_BPM, PatternId, PersistenceError, ProjectState, Track,
-    discover_soundfonts, draft_pattern_from_prompt, export_project_json, export_wav,
-    load_project_json, save_project_json_atomic,
+    DEFAULT_STEPS_PER_BAR, MAX_BPM, MIN_BPM, PatternId, ProjectState, Track, discover_soundfonts,
+    draft_pattern_from_prompt, export_wav, load_soundfont_synth, save_project_json_atomic,
 };
 use iced::alignment;
-use iced::futures::{SinkExt, StreamExt, channel::mpsc};
 use iced::widget::{
     Space, button, canvas, column, container, mouse_area, pick_list, row, scrollable, shader,
-    slider, stack, text, text_input,
+    slider, stack, text,
 };
 use iced::{Color, Element, Font, Length, Size, Subscription, Task, mouse, window};
-use notify::{EventKind, RecursiveMode, Watcher};
 
+use chat::{ChatCallbacks, ChatMessage, ChatPanelProps, ChatRole};
+use settings::{AiSettings, KeySource};
+use sync::{EXPORTS_DIR, PendingSynth, PersistError, SOUNDFONTS_DIR, WatchEvent};
 use timeline::{RULER_HEIGHT, TRACK_HEIGHT, TimelineCanvas, TimelineEvent};
 use visualizer::{BeatVisualizer, compute_beat_energy};
 
-const SOUNDFONTS_DIR: &str = "soundfonts";
-const EXPORTS_DIR: &str = "exports";
 const DEFAULT_EXPORT_SAMPLE_RATE: u32 = 44_100;
-const QUICK_PROMPTS: [&str; 3] = ["Lo-Fi Drums", "Acid Bass", "Chill Pad"];
 
 const DEFAULT_LIBRARY_WIDTH: f32 = 240.0;
 const LIBRARY_MIN_WIDTH: f32 = 170.0;
@@ -40,7 +40,7 @@ const INSPECTOR_HEIGHT: f32 = 132.0;
 
 pub fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
-        .title("BEAT-MAKER — UI Mock")
+        .title("BEAT-MAKER")
         .theme(App::theme)
         .subscription(App::subscription)
         .window(window::Settings {
@@ -52,34 +52,6 @@ pub fn main() -> iced::Result {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChatRole {
-    User,
-    Assistant,
-}
-
-#[derive(Debug, Clone)]
-struct ChatMessage {
-    role: ChatRole,
-    text: String,
-}
-
-impl ChatMessage {
-    fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::User,
-            text: text.into(),
-        }
-    }
-
-    fn assistant(text: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::Assistant,
-            text: text.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizePane {
     Left,
     Right,
@@ -88,17 +60,15 @@ enum ResizePane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
     Wav,
-    Midi,
     Json,
 }
 
 impl ExportFormat {
-    const ALL: [ExportFormat; 3] = [ExportFormat::Wav, ExportFormat::Midi, ExportFormat::Json];
+    const ALL: [ExportFormat; 2] = [ExportFormat::Wav, ExportFormat::Json];
 
     fn label(self) -> &'static str {
         match self {
             ExportFormat::Wav => "WAV",
-            ExportFormat::Midi => "MIDI",
             ExportFormat::Json => "JSON",
         }
     }
@@ -106,7 +76,6 @@ impl ExportFormat {
     fn extension(self) -> &'static str {
         match self {
             ExportFormat::Wav => "wav",
-            ExportFormat::Midi => "mid",
             ExportFormat::Json => "json",
         }
     }
@@ -123,22 +92,40 @@ struct App {
     project: ProjectState,
     project_path: Option<PathBuf>,
     last_saved_json: Option<Vec<u8>>,
+    sync_active: bool,
     audio_engine: Option<AudioEngine>,
     audio_init_error: Option<String>,
     soundfont_options: Vec<String>,
+    loaded_soundfont_name: String,
+    soundfont_loading: bool,
     selected_pattern_id: PatternId,
     selected_clip_id: Option<ClipId>,
+    previewing_pattern_id: Option<PatternId>,
     dragging_library_pattern: Option<PatternId>,
     library_filter: Option<Category>,
+    ai_only_filter: bool,
     library_width: f32,
     chat_width: f32,
     resizing_pane: Option<ResizeState>,
     visualizer_enabled: bool,
+    timeline_cache: canvas::Cache,
     ai_chat_open: bool,
     ai_input: String,
     ai_messages: Vec<ChatMessage>,
+    ai_settings: AiSettings,
+    env_api_key: Option<String>,
+    ai_settings_open: bool,
+    ai_key_input: String,
+    ai_model_input: String,
+    ai_settings_status: Option<String>,
+    ai_settings_is_error: bool,
+    available_models: Vec<String>,
+    fetching_models: bool,
+    ai_busy: bool,
+    streaming_msg_idx: Option<usize>,
     export_open: bool,
     export_format: ExportFormat,
+    exporting: bool,
     export_status: Option<String>,
     export_is_error: bool,
     last_tick: Option<Instant>,
@@ -152,15 +139,32 @@ enum Message {
     ToggleLoop,
     ChangeBpm(i16),
     SelectSoundFont(String),
+    SoundFontLoaded {
+        name: String,
+        persist_on_load: bool,
+        result: Result<PendingSynth, String>,
+    },
     ToggleVisualizer,
     ToggleAiChat,
     ToggleExport,
     SetExportFormat(ExportFormat),
     RunExport,
+    ExportFinished(Result<String, String>),
     AiInputChanged(String),
     SendAiChat,
     SendQuickPrompt(&'static str),
+    ToggleAiSettings,
+    AiKeyInputChanged(String),
+    AiModelInputChanged(String),
+    SelectAiModel(String),
+    RefreshModels,
+    ModelsFetched(Result<Vec<String>, String>),
+    SaveAiSettings,
+    ClearAiSettings,
+    AiStreamEvent(ai::AiStreamEvent),
     SetLibraryFilter(Option<Category>),
+    ToggleAiFilter,
+    TogglePreviewPattern(PatternId),
     StartLibraryDrag(PatternId),
     CancelLibraryDrag,
     StartResize(ResizePane),
@@ -171,94 +175,12 @@ enum Message {
     ToggleMute(u32),
     ToggleSolo(u32),
     SetTrackVolume(u32, f32),
+    CommitTrackVolume,
     ToggleStep(u8),
     Timeline(TimelineEvent),
     ExternalProjectChanged,
+    WatcherError(String),
     Tick(Instant),
-}
-
-fn parse_project_arg() -> Result<Option<PathBuf>, String> {
-    let mut args = std::env::args().skip(1);
-    let mut project_path = None;
-
-    while let Some(arg) = args.next() {
-        if arg == "--project" {
-            let value = args
-                .next()
-                .ok_or_else(|| "missing path after --project".to_string())?;
-            project_path = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix("--project=") {
-            if value.is_empty() {
-                return Err("missing path in --project=<path>".to_string());
-            }
-            project_path = Some(PathBuf::from(value));
-        }
-    }
-
-    Ok(project_path)
-}
-
-fn normalize_project_path(raw: PathBuf) -> PathBuf {
-    let abs = if raw.is_absolute() {
-        raw
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&raw))
-            .unwrap_or(raw)
-    };
-    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        return canon_parent.join(file_name);
-    }
-    abs
-}
-
-#[allow(clippy::ptr_arg)] // iced::Subscription::run_with requires fn(&D) where D: Hash + 'static
-fn watch_project_file(path: &PathBuf) -> impl iced::futures::Stream<Item = Message> + use<> {
-    let target = path.clone();
-    iced::stream::channel(16, move |mut output: mpsc::Sender<Message>| async move {
-        let Some(target_name) = target.file_name().map(std::ffi::OsStr::to_os_string) else {
-            return;
-        };
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-
-        let (raw_tx, mut raw_rx) = mpsc::unbounded();
-        let watcher_result =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                let Ok(event) = res else {
-                    return;
-                };
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                if event
-                    .paths
-                    .iter()
-                    .any(|p| p.file_name() == Some(target_name.as_os_str()))
-                {
-                    let _ = raw_tx.unbounded_send(());
-                }
-            });
-
-        let Ok(mut watcher) = watcher_result else {
-            return;
-        };
-        if watcher.watch(&parent, RecursiveMode::NonRecursive).is_err() {
-            return;
-        }
-
-        while let Some(()) = raw_rx.next().await {
-            if output.send(Message::ExternalProjectChanged).await.is_err() {
-                break;
-            }
-        }
-        drop(watcher);
-    })
 }
 
 impl From<TimelineEvent> for Message {
@@ -268,146 +190,235 @@ impl From<TimelineEvent> for Message {
 }
 
 impl App {
-    fn boot() -> Self {
-        let mut status_error = None;
-        let mut last_saved_json = None;
+    fn boot() -> (Self, Task<Message>) {
+        let boot = sync::load_boot_project(sync::parse_project_arg());
+        let sync_active = boot.project_path.is_some();
 
-        let (project_path, project) = match parse_project_arg() {
-            Ok(Some(raw_path)) => {
-                let path = normalize_project_path(raw_path);
-                match load_project_json(&path) {
-                    Ok(loaded) => {
-                        last_saved_json = std::fs::read(&path).ok();
-                        (Some(path), loaded)
-                    }
-                    Err(PersistenceError::Io(err)) if err.kind() == ErrorKind::NotFound => {
-                        let demo = ProjectState::demo_preset();
-                        match save_project_json_atomic(&demo, &path) {
-                            Ok(()) => {
-                                last_saved_json = serde_json::to_string_pretty(&demo)
-                                    .ok()
-                                    .map(String::into_bytes);
-                            }
-                            Err(save_err) => {
-                                status_error = Some(save_err.to_string());
-                            }
-                        }
-                        (Some(path), demo)
-                    }
-                    Err(err) => {
-                        status_error = Some(err.to_string());
-                        (Some(path), ProjectState::demo_preset())
-                    }
-                }
-            }
-            Ok(None) => (None, ProjectState::demo_preset()),
-            Err(err) => {
-                status_error = Some(err);
-                (None, ProjectState::demo_preset())
-            }
-        };
-
-        let selected_pattern_id = project
+        let selected_pattern_id = boot
+            .project
             .patterns
             .first()
             .map(|p| p.id)
             .unwrap_or(PatternId(1));
 
         let mut soundfont_options = vec![BUILTIN_SYNTH_NAME.to_string()];
-        for path in discover_soundfonts(PathBuf::from(SOUNDFONTS_DIR).as_path()) {
+        for path in discover_soundfonts(Path::new(SOUNDFONTS_DIR)) {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 soundfont_options.push(name.to_string());
             }
         }
 
-        let (audio_engine, audio_init_error) = match AudioEngine::start(&project) {
+        let (audio_engine, audio_init_error) = match AudioEngine::start(&boot.project) {
             Ok(engine) => (Some(engine), None),
             Err(err) => (None, Some(err.to_string())),
         };
 
-        Self {
-            project,
-            project_path,
-            last_saved_json,
+        let ai_settings = settings::load_settings();
+        let env_api_key = std::env::var("GEMINI_API_KEY").ok();
+        let ai_key_input = ai_settings.api_key.clone();
+        let ai_model_input = ai_settings.normalized_model().to_string();
+        let mut available_models: Vec<String> = settings::MODEL_PRESETS
+            .iter()
+            .map(|m| (*m).to_string())
+            .collect();
+        if !ai_model_input.is_empty() && !available_models.contains(&ai_model_input) {
+            available_models.push(ai_model_input.clone());
+        }
+        let effective_key = ai_settings.effective_api_key_with_env(env_api_key.as_deref());
+        let (fetching_models, model_task) = match &effective_key {
+            Some((key, _)) => (
+                true,
+                Task::perform(
+                    ai::fetch_available_models(key.clone()),
+                    Message::ModelsFetched,
+                ),
+            ),
+            None => (false, Task::none()),
+        };
+        let initial_greeting = match effective_key {
+            Some((_, KeySource::Saved)) => {
+                "Gemini mode active (saved key). Describe a beat, bassline, chord progression, or timeline edit."
+            }
+            Some((_, KeySource::EnvVar)) => {
+                "Gemini mode active (GEMINI_API_KEY). Describe a beat, bassline, chord progression, or timeline edit."
+            }
+            None => {
+                "Describe a loop (e.g. 'dense trap drums', 'acid bassline', 'warm pad') to generate a pattern into your library. Click [ KEY ] to enable Gemini AI."
+            }
+        };
+
+        let mut app = Self {
+            project: boot.project,
+            project_path: boot.project_path,
+            last_saved_json: boot.last_saved_json,
+            sync_active,
             audio_engine,
             audio_init_error,
             soundfont_options,
+            loaded_soundfont_name: BUILTIN_SYNTH_NAME.to_string(),
+            soundfont_loading: false,
             selected_pattern_id,
             selected_clip_id: None,
+            previewing_pattern_id: None,
             dragging_library_pattern: None,
             library_filter: None,
+            ai_only_filter: false,
             library_width: DEFAULT_LIBRARY_WIDTH,
             chat_width: DEFAULT_CHAT_WIDTH,
             resizing_pane: None,
             visualizer_enabled: true,
+            timeline_cache: canvas::Cache::default(),
             ai_chat_open: true,
             ai_input: String::new(),
-            ai_messages: vec![ChatMessage::assistant(
-                "Describe a loop (e.g. 'dense trap drums', 'acid bassline', 'warm pad') to generate a mock pattern into your library. Click any empty timeline cell to place it.",
-            )],
+            ai_messages: vec![ChatMessage::assistant(initial_greeting)],
+            ai_settings,
+            env_api_key,
+            ai_settings_open: false,
+            ai_key_input,
+            ai_model_input,
+            ai_settings_status: None,
+            ai_settings_is_error: false,
+            available_models,
+            fetching_models,
+            ai_busy: false,
+            streaming_msg_idx: None,
             export_open: false,
             export_format: ExportFormat::Wav,
+            exporting: false,
             export_status: None,
             export_is_error: false,
             last_tick: None,
-            status_error,
+            status_error: boot.error,
+        };
+        let sf_task = app.sync_soundfont_task(app.project.soundfont_name.clone(), false);
+        (app, Task::batch([model_task, sf_task]))
+    }
+
+    fn effective_api_key(&self) -> Option<(String, KeySource)> {
+        self.ai_settings
+            .effective_api_key_with_env(self.env_api_key.as_deref())
+    }
+
+    fn invalidate_timeline(&mut self) {
+        self.timeline_cache.clear();
+    }
+
+    fn push_chat(&mut self, msg: ChatMessage) {
+        chat::push_message(&mut self.ai_messages, &mut self.streaming_msg_idx, msg);
+    }
+
+    fn ensure_current_model_in_list(&mut self) {
+        let current = self.ai_model_input.trim();
+        if !current.is_empty() && !self.available_models.iter().any(|m| m == current) {
+            self.available_models.push(current.to_string());
         }
     }
 
-    fn persist_project(&mut self) {
-        let Some(path) = self.project_path.clone() else {
-            return;
+    fn trigger_model_fetch(&mut self) -> Task<Message> {
+        let Some((api_key, _)) = self.effective_api_key() else {
+            return Task::none();
         };
-        let bytes = serde_json::to_string_pretty(&self.project)
-            .ok()
-            .map(String::into_bytes);
-        match save_project_json_atomic(&self.project, &path) {
-            Ok(()) => {
-                self.last_saved_json = bytes;
+        self.fetching_models = true;
+        Task::perform(ai::fetch_available_models(api_key), Message::ModelsFetched)
+    }
+
+    fn sync_soundfont_task(&mut self, target: String, persist_on_load: bool) -> Task<Message> {
+        if target == self.loaded_soundfont_name {
+            if persist_on_load {
+                self.run_command(Command::SelectSoundFont(target));
             }
+            return Task::none();
+        }
+
+        if target == BUILTIN_SYNTH_NAME {
+            if let Some(engine) = &mut self.audio_engine {
+                engine.use_fallback_synth();
+                engine.collect_garbage();
+            }
+            self.loaded_soundfont_name = BUILTIN_SYNTH_NAME.to_string();
+            if persist_on_load {
+                self.run_command(Command::SelectSoundFont(target));
+            }
+            return Task::none();
+        }
+
+        let sf_path = match sync::resolve_soundfont_path(&target) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Task::none(),
             Err(err) => {
-                self.status_error = Some(err.to_string());
+                self.status_error = Some(err);
+                return Task::none();
+            }
+        };
+
+        let Some(engine) = &self.audio_engine else {
+            self.loaded_soundfont_name = target.clone();
+            if persist_on_load {
+                self.run_command(Command::SelectSoundFont(target));
+            }
+            return Task::none();
+        };
+
+        let sample_rate = engine.sample_rate();
+        self.soundfont_loading = true;
+        let name = target.clone();
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    load_soundfont_synth(&sf_path, sample_rate)
+                        .map(PendingSynth::new)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                let result = match res {
+                    Ok(inner) => inner,
+                    Err(join_err) => Err(format!("soundfont loader task failed: {join_err}")),
+                };
+                Message::SoundFontLoaded {
+                    name,
+                    persist_on_load,
+                    result,
+                }
+            },
+            std::convert::identity,
+        )
+    }
+
+    fn persist_project(&mut self) -> Task<Message> {
+        let Some(path) = self.project_path.clone() else {
+            return Task::none();
+        };
+        match sync::persist_if_unchanged(&self.project, &path, self.last_saved_json.as_deref()) {
+            Ok(bytes) => {
+                self.last_saved_json = Some(bytes);
+                Task::none()
+            }
+            Err(PersistError::Conflict) => {
+                let task = self.reload_external_project();
+                self.status_error =
+                    Some("Project changed on disk; reloaded external changes".to_string());
+                task
+            }
+            Err(PersistError::Failed(err)) => {
+                self.status_error = Some(err);
+                Task::none()
             }
         }
     }
 
-    fn reload_external_project(&mut self) {
-        let Some(path) = self.project_path.clone() else {
-            return;
-        };
-        let bytes = match std::fs::read(&path) {
-            Ok(data) => data,
-            Err(err) => {
-                self.status_error = Some(format!("project reload error: {err}"));
-                return;
-            }
-        };
-
-        // Ignore filesystem notifications caused by our own atomic save.
-        if self.last_saved_json.as_deref() == Some(bytes.as_slice()) {
-            return;
-        }
-
-        let loaded: ProjectState = match serde_json::from_slice(&bytes) {
-            Ok(project) => project,
-            Err(err) => {
-                self.status_error = Some(format!("project JSON error: {err}"));
-                return;
-            }
-        };
-
-        let (live_playing, live_beat) = match &self.audio_engine {
-            Some(engine) => {
-                let clock = engine.clock();
-                (clock.is_playing(), clock.playhead_beats())
-            }
-            None => (self.project.is_playing, self.project.playhead_beats),
+    fn apply_loaded_project(&mut self, loaded: ProjectState) {
+        let (live_playing, live_beat) = if self.previewing_pattern_id.is_some() {
+            (false, self.project.playhead_beats)
+        } else if let Some(engine) = &self.audio_engine {
+            let clock = engine.clock();
+            (clock.is_playing(), clock.playhead_beats())
+        } else {
+            (self.project.is_playing, self.project.playhead_beats)
         };
 
         self.project = loaded;
         self.project.is_playing = live_playing;
         self.project.playhead_beats = live_beat.clamp(0.0, self.project.total_beats());
-        self.last_saved_json = Some(bytes);
         self.status_error = None;
 
         if self
@@ -425,27 +436,77 @@ impl App {
                 .unwrap_or(PatternId(1));
         }
         if self
+            .previewing_pattern_id
+            .is_some_and(|id| self.project.pattern(id).is_none())
+        {
+            self.previewing_pattern_id = None;
+        }
+        if self
             .dragging_library_pattern
             .is_some_and(|id| self.project.pattern(id).is_none())
         {
             self.dragging_library_pattern = None;
         }
+        self.invalidate_timeline();
+    }
 
+    fn reload_external_project(&mut self) -> Task<Message> {
+        let Some(path) = self.project_path.clone() else {
+            return Task::none();
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(err) => {
+                self.status_error = Some(format!("project reload error: {err}"));
+                return Task::none();
+            }
+        };
+
+        // Ignore filesystem notifications caused by our own atomic save.
+        if self.last_saved_json.as_deref() == Some(bytes.as_slice()) {
+            return Task::none();
+        }
+
+        let loaded: ProjectState = match serde_json::from_slice(&bytes) {
+            Ok(project) => project,
+            Err(err) => {
+                self.status_error = Some(format!("project JSON error: {err}"));
+                return Task::none();
+            }
+        };
+
+        self.apply_loaded_project(loaded);
+        self.last_saved_json = Some(bytes);
         self.sync_audio();
+        let target_sf = self.project.soundfont_name.clone();
+        self.sync_soundfont_task(target_sf, false)
     }
 
     fn sync_audio(&mut self) {
+        if let Some(pid) = self.previewing_pattern_id {
+            if let Some(pattern) = self.project.pattern(pid).cloned() {
+                if let Some(engine) = &mut self.audio_engine {
+                    engine.sync_pattern_preview(&pattern, self.project.bpm);
+                    engine.collect_garbage();
+                }
+            } else {
+                self.stop_preview();
+            }
+            return;
+        }
         if let Some(engine) = &mut self.audio_engine {
             engine.sync_project(&self.project);
             engine.collect_garbage();
         }
     }
 
-    fn selected_soundfont_path(&self) -> Option<PathBuf> {
-        if self.project.soundfont_name == BUILTIN_SYNTH_NAME {
-            None
-        } else {
-            Some(PathBuf::from(SOUNDFONTS_DIR).join(&self.project.soundfont_name))
+    fn stop_preview(&mut self) {
+        self.previewing_pattern_id = None;
+        if let Some(engine) = &mut self.audio_engine {
+            engine.set_playing(false);
+            engine.sync_project(&self.project);
+            engine.seek_beat(self.project.playhead_beats);
+            engine.collect_garbage();
         }
     }
 
@@ -503,11 +564,16 @@ impl App {
                 },
             ));
         }
-        if self.project.is_playing {
+        if self.project.is_playing || self.previewing_pattern_id.is_some() {
             subs.push(iced::time::every(Duration::from_millis(16)).map(Message::Tick));
         }
         if let Some(path) = &self.project_path {
-            subs.push(Subscription::run_with(path.clone(), watch_project_file));
+            subs.push(
+                Subscription::run_with(path.clone(), sync::watch_project_file).map(|ev| match ev {
+                    WatchEvent::Changed => Message::ExternalProjectChanged,
+                    WatchEvent::Error(err) => Message::WatcherError(err),
+                }),
+            );
         }
         Subscription::batch(subs)
     }
@@ -520,11 +586,25 @@ impl App {
                 | Command::SeekBeat(_)
                 | Command::AdvancePlayhead { .. }
         );
+        let affects_timeline = !matches!(
+            command,
+            Command::TogglePlay
+                | Command::Stop
+                | Command::ToggleLoop
+                | Command::SetBpm(_)
+                | Command::SeekBeat(_)
+                | Command::AdvancePlayhead { .. }
+                | Command::SetTrackVolume { .. }
+                | Command::SelectSoundFont(_)
+        );
         match self.project.apply(command) {
             Ok(outcome) => {
                 self.status_error = None;
+                if affects_timeline {
+                    self.invalidate_timeline();
+                }
                 if should_persist {
-                    self.persist_project();
+                    let _ = self.persist_project();
                 }
                 Some(outcome)
             }
@@ -535,12 +615,35 @@ impl App {
         }
     }
 
-    fn submit_ai_prompt(&mut self, prompt: &str) {
+    fn submit_ai_prompt(&mut self, prompt: &str) -> Task<Message> {
         let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return;
+        if trimmed.is_empty() || self.ai_busy {
+            return Task::none();
         }
-        self.ai_messages.push(ChatMessage::user(trimmed));
+
+        if let Some((api_key, _source)) = self.effective_api_key() {
+            let recent_history: Vec<(bool, String)> = self
+                .ai_messages
+                .iter()
+                .map(|m| (m.role == ChatRole::User, m.text.clone()))
+                .collect();
+            let model = self.ai_settings.normalized_model().to_string();
+            let initial_context = ai::compact_project_context(&self.project);
+            let user_prompt = trimmed.to_string();
+
+            self.push_chat(ChatMessage::user(trimmed));
+            self.push_chat(ChatMessage::assistant_streaming("Connecting..."));
+            self.streaming_msg_idx = Some(self.ai_messages.len() - 1);
+            self.ai_input.clear();
+            self.ai_busy = true;
+
+            return Task::run(
+                ai::stream_agent_turn(api_key, model, user_prompt, initial_context, recent_history),
+                Message::AiStreamEvent,
+            );
+        }
+
+        self.push_chat(ChatMessage::user(trimmed));
 
         let (name, category, bars, notes) = draft_pattern_from_prompt(trimmed);
         let summary_name = name.clone();
@@ -556,25 +659,30 @@ impl App {
             self.selected_pattern_id = new_id;
             self.library_filter = None;
             self.ai_input.clear();
+            self.invalidate_timeline();
             let bar_label = if bars == 1 {
                 "1 bar".to_string()
             } else {
                 format!("{bars} bars")
             };
-            self.ai_messages.push(ChatMessage::assistant(format!(
+            self.push_chat(ChatMessage::assistant(format!(
                 "Generated \"{summary_name}\" ({}, {bar_label}) and selected it in the library. Click any empty timeline cell to place it.",
                 category.label(),
             )));
         } else {
-            self.ai_messages.push(ChatMessage::assistant(
+            self.push_chat(ChatMessage::assistant(
                 "Could not generate pattern. Check the status message in the inspector.",
             ));
         }
+        Task::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TogglePlay => {
+                if self.previewing_pattern_id.is_some() {
+                    self.stop_preview();
+                }
                 if self.run_command(Command::TogglePlay).is_some()
                     && let Some(engine) = &mut self.audio_engine
                 {
@@ -587,6 +695,9 @@ impl App {
                 };
             }
             Message::Stop => {
+                if self.previewing_pattern_id.is_some() {
+                    self.stop_preview();
+                }
                 if self.run_command(Command::Stop).is_some()
                     && let Some(engine) = &mut self.audio_engine
                 {
@@ -603,36 +714,52 @@ impl App {
                 let target = (self.project.bpm as i32 + delta as i32)
                     .clamp(MIN_BPM as i32, MAX_BPM as i32) as u16;
                 if self.run_command(Command::SetBpm(target)).is_some() {
-                    self.sync_audio();
+                    if self.previewing_pattern_id.is_some() {
+                        if let Some(engine) = &mut self.audio_engine {
+                            engine.set_bpm(self.project.bpm);
+                        }
+                    } else {
+                        self.sync_audio();
+                    }
                 }
             }
             Message::SelectSoundFont(name) => {
-                if name == BUILTIN_SYNTH_NAME {
-                    if self.run_command(Command::SelectSoundFont(name)).is_some()
-                        && let Some(engine) = &mut self.audio_engine
-                    {
-                        engine.use_fallback_synth();
-                        engine.collect_garbage();
-                    }
-                } else {
-                    let path = PathBuf::from(SOUNDFONTS_DIR).join(&name);
-                    if let Some(engine) = &mut self.audio_engine {
-                        match engine.load_soundfont_file(&path) {
-                            Ok(()) => {
-                                engine.collect_garbage();
-                                self.run_command(Command::SelectSoundFont(name));
-                            }
-                            Err(err) => {
+                return self.sync_soundfont_task(name, true);
+            }
+            Message::SoundFontLoaded {
+                name,
+                persist_on_load,
+                result,
+            } => {
+                self.soundfont_loading = false;
+                if !persist_on_load && name != self.project.soundfont_name {
+                    return Task::none();
+                }
+                match result {
+                    Ok(pending) => {
+                        if let Some(synth) = pending.take()
+                            && let Some(engine) = &mut self.audio_engine
+                        {
+                            if let Err(err) = engine.install_soundfont_synth(synth) {
                                 self.status_error = Some(err.to_string());
+                                return Task::none();
                             }
+                            engine.collect_garbage();
                         }
-                    } else {
-                        self.run_command(Command::SelectSoundFont(name));
+                        self.loaded_soundfont_name = name.clone();
+                        self.status_error = None;
+                        if persist_on_load {
+                            self.run_command(Command::SelectSoundFont(name));
+                        }
+                    }
+                    Err(err) => {
+                        self.status_error = Some(err);
                     }
                 }
             }
             Message::ToggleVisualizer => {
                 self.visualizer_enabled = !self.visualizer_enabled;
+                self.invalidate_timeline();
             }
             Message::ToggleAiChat => {
                 self.ai_chat_open = !self.ai_chat_open;
@@ -650,29 +777,62 @@ impl App {
                 self.export_is_error = false;
             }
             Message::RunExport => {
-                let filename = format!(
-                    "beat-maker_{}bpm.{}",
-                    self.project.bpm,
-                    self.export_format.extension()
+                if self.exporting {
+                    return Task::none();
+                }
+                let stem = format!("beat-maker_{}bpm", self.project.bpm);
+                let out_path = sync::unique_export_path(
+                    Path::new(EXPORTS_DIR),
+                    &stem,
+                    self.export_format.extension(),
                 );
-                let out_path = PathBuf::from(EXPORTS_DIR).join(&filename);
                 match self.export_format {
                     ExportFormat::Wav => {
+                        let sf_path =
+                            match sync::resolve_soundfont_path(&self.project.soundfont_name) {
+                                Ok(path) => path,
+                                Err(err) => {
+                                    self.export_is_error = true;
+                                    self.export_status = Some(format!("Export failed: {err}"));
+                                    return Task::none();
+                                }
+                            };
                         let sample_rate = self
                             .audio_engine
                             .as_ref()
                             .map(AudioEngine::sample_rate)
                             .unwrap_or(DEFAULT_EXPORT_SAMPLE_RATE);
-                        let sf_path = self.selected_soundfont_path();
-                        match export_wav(&self.project, &out_path, sample_rate, sf_path.as_deref())
-                        {
-                            Ok(report) => {
+                        let project = self.project.clone();
+                        self.exporting = true;
+                        self.export_is_error = false;
+                        self.export_status = Some("Exporting WAV...".to_string());
+                        return Task::perform(
+                            async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    export_wav(&project, &out_path, sample_rate, sf_path.as_deref())
+                                        .map(|report| {
+                                            format!(
+                                                "Saved {} ({:.1}s)",
+                                                report.path.display(),
+                                                report.duration_seconds
+                                            )
+                                        })
+                                        .map_err(|err| format!("Export failed: {err}"))
+                                })
+                                .await;
+                                match res {
+                                    Ok(inner) => inner,
+                                    Err(join_err) => Err(format!("Export task failed: {join_err}")),
+                                }
+                            },
+                            Message::ExportFinished,
+                        );
+                    }
+                    ExportFormat::Json => {
+                        match save_project_json_atomic(&self.project, &out_path) {
+                            Ok(()) => {
                                 self.export_is_error = false;
-                                self.export_status = Some(format!(
-                                    "Saved {} ({:.1}s)",
-                                    report.path.display(),
-                                    report.duration_seconds
-                                ));
+                                self.export_status = Some(format!("Saved {}", out_path.display()));
                             }
                             Err(err) => {
                                 self.export_is_error = true;
@@ -680,19 +840,18 @@ impl App {
                             }
                         }
                     }
-                    ExportFormat::Json => match export_project_json(&self.project, &out_path) {
-                        Ok(()) => {
-                            self.export_is_error = false;
-                            self.export_status = Some(format!("Saved {}", out_path.display()));
-                        }
-                        Err(err) => {
-                            self.export_is_error = true;
-                            self.export_status = Some(format!("Export failed: {err}"));
-                        }
-                    },
-                    ExportFormat::Midi => {
+                }
+            }
+            Message::ExportFinished(result) => {
+                self.exporting = false;
+                match result {
+                    Ok(msg) => {
                         self.export_is_error = false;
-                        self.export_status = Some("MIDI export coming in next phase".to_string());
+                        self.export_status = Some(msg);
+                    }
+                    Err(err) => {
+                        self.export_is_error = true;
+                        self.export_status = Some(err);
                     }
                 }
             }
@@ -701,20 +860,215 @@ impl App {
             }
             Message::SendAiChat => {
                 let prompt = self.ai_input.clone();
-                self.submit_ai_prompt(&prompt);
+                return self.submit_ai_prompt(&prompt);
             }
             Message::SendQuickPrompt(prompt) => {
-                self.submit_ai_prompt(prompt);
+                return self.submit_ai_prompt(prompt);
             }
+            Message::ToggleAiSettings => {
+                self.ai_settings_open = !self.ai_settings_open;
+            }
+            Message::AiKeyInputChanged(value) => {
+                self.ai_key_input = value;
+                self.ai_settings_status = None;
+                self.ai_settings_is_error = false;
+            }
+            Message::AiModelInputChanged(value) => {
+                self.ai_model_input = value;
+                self.ai_settings_status = None;
+                self.ai_settings_is_error = false;
+            }
+            Message::SelectAiModel(model) => {
+                self.ai_model_input = model;
+                self.ai_settings_status = None;
+                self.ai_settings_is_error = false;
+            }
+            Message::RefreshModels => {
+                if self.fetching_models {
+                    return Task::none();
+                }
+                self.env_api_key = std::env::var("GEMINI_API_KEY").ok();
+                if self.effective_api_key().is_none() {
+                    self.ai_settings_is_error = true;
+                    self.ai_settings_status =
+                        Some("Save an API key or set GEMINI_API_KEY first".to_string());
+                    return Task::none();
+                }
+                self.ai_settings_is_error = false;
+                self.ai_settings_status = Some("Fetching models...".to_string());
+                return self.trigger_model_fetch();
+            }
+            Message::ModelsFetched(result) => {
+                self.fetching_models = false;
+                match result {
+                    Ok(models) => {
+                        let count = models.len();
+                        self.available_models = models;
+                        self.ensure_current_model_in_list();
+                        self.ai_settings_is_error = false;
+                        self.ai_settings_status = Some(format!("Loaded {count} models from API"));
+                    }
+                    Err(err) => {
+                        self.ai_settings_is_error = true;
+                        self.ai_settings_status = Some(err);
+                    }
+                }
+            }
+            Message::SaveAiSettings => {
+                let raw_model = {
+                    let trimmed = self.ai_model_input.trim();
+                    if trimmed.is_empty() {
+                        settings::DEFAULT_MODEL
+                    } else {
+                        trimmed
+                    }
+                };
+                let model = match ai::validate_model_name(raw_model) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        self.ai_settings_is_error = true;
+                        self.ai_settings_status = Some(err);
+                        return Task::none();
+                    }
+                };
+                let next = AiSettings {
+                    api_key: self.ai_key_input.trim().to_string(),
+                    model: model.clone(),
+                };
+                match settings::save_settings(&next) {
+                    Ok(_path) => {
+                        self.ai_settings = next;
+                        self.env_api_key = std::env::var("GEMINI_API_KEY").ok();
+                        self.ai_key_input = self.ai_settings.api_key.clone();
+                        self.ai_model_input = model;
+                        self.ensure_current_model_in_list();
+                        self.ai_settings_is_error = false;
+                        let status = if cfg!(unix) {
+                            "Saved to OS app config (0600)"
+                        } else {
+                            "Saved to OS app config"
+                        };
+                        self.ai_settings_status = Some(status.to_string());
+                        return self.trigger_model_fetch();
+                    }
+                    Err(err) => {
+                        self.ai_settings_is_error = true;
+                        self.ai_settings_status = Some(err);
+                    }
+                }
+            }
+            Message::ClearAiSettings => {
+                let next = AiSettings {
+                    api_key: String::new(),
+                    model: self.ai_settings.normalized_model().to_string(),
+                };
+                match settings::save_settings(&next) {
+                    Ok(_path) => {
+                        self.ai_settings = next;
+                        self.env_api_key = std::env::var("GEMINI_API_KEY").ok();
+                        self.ai_key_input.clear();
+                        self.ai_settings_is_error = false;
+                        self.ai_settings_status = Some("Cleared saved key".to_string());
+                    }
+                    Err(err) => {
+                        self.ai_settings_is_error = true;
+                        self.ai_settings_status = Some(err);
+                    }
+                }
+            }
+            Message::AiStreamEvent(event) => match event {
+                ai::AiStreamEvent::Status(status) => {
+                    if let Some(idx) = self.streaming_msg_idx
+                        && let Some(msg) = self.ai_messages.get_mut(idx)
+                    {
+                        msg.status = Some(status);
+                    }
+                }
+                ai::AiStreamEvent::ToolCall { name, args, reply } => {
+                    let exec = ai::execute_tool_call(&mut self.project, &name, &args);
+                    let mut reload_task = Task::none();
+                    if let Some(pid) = exec.created_pattern_id
+                        && self.project.pattern(pid).is_some()
+                    {
+                        self.selected_pattern_id = pid;
+                        self.library_filter = None;
+                    }
+                    if let Some(label) = exec.action.clone() {
+                        if let Some(idx) = self.streaming_msg_idx
+                            && let Some(msg) = self.ai_messages.get_mut(idx)
+                        {
+                            msg.actions.push(label);
+                        }
+                        self.invalidate_timeline();
+                        self.sync_audio();
+                        reload_task = self.persist_project();
+                    }
+                    reply.send(exec);
+                    return reload_task;
+                }
+                ai::AiStreamEvent::TextDelta(delta) => {
+                    if let Some(idx) = self.streaming_msg_idx
+                        && let Some(msg) = self.ai_messages.get_mut(idx)
+                    {
+                        msg.status = None;
+                        msg.text.push_str(&delta);
+                    }
+                }
+                ai::AiStreamEvent::Finished => {
+                    if let Some(idx) = self.streaming_msg_idx
+                        && let Some(msg) = self.ai_messages.get_mut(idx)
+                    {
+                        msg.status = None;
+                        if msg.text.is_empty() && !msg.actions.is_empty() {
+                            msg.text = "Done.".to_string();
+                        }
+                    }
+                    self.ai_busy = false;
+                    self.streaming_msg_idx = None;
+                }
+                ai::AiStreamEvent::Error(err) => {
+                    if let Some(idx) = self.streaming_msg_idx
+                        && let Some(msg) = self.ai_messages.get_mut(idx)
+                    {
+                        msg.status = None;
+                        if !msg.text.is_empty() {
+                            msg.text.push_str("\n\n");
+                        }
+                        msg.text.push_str(&format!("Error: {err}"));
+                    } else {
+                        self.push_chat(ChatMessage::assistant(format!("Error: {err}")));
+                    }
+                    self.ai_busy = false;
+                    self.streaming_msg_idx = None;
+                }
+            },
             Message::SetLibraryFilter(filter) => {
                 self.library_filter = filter;
+            }
+            Message::ToggleAiFilter => {
+                self.ai_only_filter = !self.ai_only_filter;
+            }
+            Message::TogglePreviewPattern(pid) => {
+                if self.previewing_pattern_id == Some(pid) {
+                    self.stop_preview();
+                } else if let Some(pattern) = self.project.pattern(pid).cloned() {
+                    self.project.is_playing = false;
+                    self.previewing_pattern_id = Some(pid);
+                    self.selected_pattern_id = pid;
+                    self.invalidate_timeline();
+                    if let Some(engine) = &mut self.audio_engine {
+                        engine.start_pattern_preview(&pattern, self.project.bpm);
+                    }
+                }
             }
             Message::StartLibraryDrag(pattern_id) => {
                 self.selected_pattern_id = pattern_id;
                 self.dragging_library_pattern = Some(pattern_id);
+                self.invalidate_timeline();
             }
             Message::CancelLibraryDrag => {
                 self.dragging_library_pattern = None;
+                self.invalidate_timeline();
             }
             Message::StartResize(pane) => {
                 let start_width = match pane {
@@ -786,12 +1140,22 @@ impl App {
                 }
             }
             Message::SetTrackVolume(track_id, volume) => {
-                if self
-                    .run_command(Command::SetTrackVolume { track_id, volume })
-                    .is_some()
+                // Apply live for immediate feedback without fsyncing on every drag pixel.
+                match self
+                    .project
+                    .apply(Command::SetTrackVolume { track_id, volume })
                 {
-                    self.sync_audio();
+                    Ok(_) => {
+                        self.status_error = None;
+                        self.sync_audio();
+                    }
+                    Err(err) => {
+                        self.status_error = Some(err.to_string());
+                    }
                 }
+            }
+            Message::CommitTrackVolume => {
+                return self.persist_project();
             }
             Message::ToggleStep(step) => {
                 let pitch = self
@@ -812,6 +1176,9 @@ impl App {
             }
             Message::Timeline(event) => match event {
                 TimelineEvent::SeekBeat(beat) => {
+                    if self.previewing_pattern_id.is_some() {
+                        self.stop_preview();
+                    }
                     if self.run_command(Command::SeekBeat(beat)).is_some()
                         && let Some(engine) = &mut self.audio_engine
                     {
@@ -823,6 +1190,7 @@ impl App {
                     if let Some(clip) = self.project.clip(clip_id) {
                         self.selected_pattern_id = clip.pattern_id;
                     }
+                    self.invalidate_timeline();
                 }
                 TimelineEvent::PlaceClip {
                     track_id,
@@ -857,6 +1225,7 @@ impl App {
                         self.selected_pattern_id = pattern_id;
                         self.sync_audio();
                     }
+                    self.invalidate_timeline();
                 }
                 TimelineEvent::MoveClip {
                     clip_id,
@@ -888,13 +1257,22 @@ impl App {
                 }
                 TimelineEvent::CancelLibraryDrag => {
                     self.dragging_library_pattern = None;
+                    self.invalidate_timeline();
                 }
             },
             Message::ExternalProjectChanged => {
-                self.reload_external_project();
+                return self.reload_external_project();
+            }
+            Message::WatcherError(err) => {
+                self.sync_active = false;
+                self.status_error = Some(err);
             }
             Message::Tick(now) => {
-                if let Some(engine) = &mut self.audio_engine {
+                if self.previewing_pattern_id.is_some() {
+                    if let Some(engine) = &mut self.audio_engine {
+                        engine.collect_garbage();
+                    }
+                } else if let Some(engine) = &mut self.audio_engine {
                     let clock = engine.clock();
                     self.project.playhead_beats = clock.playhead_beats();
                     self.project.is_playing = clock.is_playing();
@@ -967,7 +1345,7 @@ impl App {
             container(Space::new())
                 .width(Length::Fill)
                 .height(1)
-                .style(|_| theme::h_divider()),
+                .style(|_| theme::divider()),
         ];
 
         if self.export_open {
@@ -975,7 +1353,7 @@ impl App {
                 container(Space::new())
                     .width(Length::Fill)
                     .height(1)
-                    .style(|_| theme::h_divider()),
+                    .style(|_| theme::divider()),
             );
         }
 
@@ -983,7 +1361,7 @@ impl App {
             container(Space::new())
                 .width(Length::Fill)
                 .height(1)
-                .style(|_| theme::h_divider()),
+                .style(|_| theme::divider()),
         );
         let layout = layout.push(bottom);
 
@@ -998,26 +1376,10 @@ impl App {
         let (bar, beat) = self.project.position_bar_beat();
         let pos_text = format!("BAR {bar:02}.{beat}");
 
-        let brand = row![
-            text("BEAT-MAKER")
-                .size(14)
-                .font(Font::MONOSPACE)
-                .color(theme::TEXT),
-            container(
-                text("UI MOCK")
-                    .size(9)
-                    .font(Font::MONOSPACE)
-                    .color(theme::ACCENT_SOLO)
-            )
-            .padding([2, 6])
-            .style(|_| theme::pill_badge(
-                theme::with_alpha(theme::ACCENT_SOLO, 0.5),
-                theme::with_alpha(theme::ACCENT_SOLO, 0.12),
-                theme::ACCENT_SOLO
-            )),
-        ]
-        .spacing(8)
-        .align_y(alignment::Vertical::Center);
+        let brand = text("BEAT-MAKER")
+            .size(14)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT);
 
         let play_label = if self.project.is_playing {
             "■ PAUSE"
@@ -1077,10 +1439,14 @@ impl App {
 
         let sf_options: Vec<String> = self.soundfont_options.clone();
         let sf_picker = row![
-            text("SF2")
-                .size(10)
-                .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
+            text(if self.soundfont_loading {
+                "SF2…"
+            } else {
+                "SF2"
+            })
+            .size(10)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_MUTED),
             pick_list(
                 sf_options,
                 Some(self.project.soundfont_name.clone()),
@@ -1121,7 +1487,7 @@ impl App {
             container(Space::new())
                 .width(1)
                 .height(22)
-                .style(|_| theme::v_divider()),
+                .style(|_| theme::divider()),
             row![play_btn, rew_btn, loop_btn]
                 .spacing(6)
                 .align_y(alignment::Vertical::Center),
@@ -1172,7 +1538,7 @@ impl App {
             container(Space::new())
                 .width(1)
                 .height(16)
-                .style(|_| theme::v_divider()),
+                .style(|_| theme::divider()),
             summary,
         ]
         .spacing(10)
@@ -1193,10 +1559,17 @@ impl App {
             );
         }
 
-        let export_now_btn = button(text("[ EXPORT NOW ]").size(10).font(Font::MONOSPACE))
+        let export_label = if self.exporting {
+            "[ EXPORTING... ]"
+        } else {
+            "[ EXPORT NOW ]"
+        };
+        let mut export_now_btn = button(text(export_label).size(10).font(Font::MONOSPACE))
             .padding([4, 10])
-            .style(theme::transport_button(true, theme::ACCENT_PLAY))
-            .on_press(Message::RunExport);
+            .style(theme::transport_button(!self.exporting, theme::ACCENT_PLAY));
+        if !self.exporting {
+            export_now_btn = export_now_btn.on_press(Message::RunExport);
+        }
 
         let close_btn = button(text("[ × ]").size(10).font(Font::MONOSPACE))
             .padding([4, 8])
@@ -1215,117 +1588,35 @@ impl App {
     }
 
     fn view_ai_chat_panel(&self) -> Element<'_, Message> {
-        let header = row![
-            text("AI CHAT")
-                .size(10)
-                .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
-            container(
-                text("MOCK")
-                    .size(9)
-                    .font(Font::MONOSPACE)
-                    .color(theme::ACCENT_AI),
-            )
-            .padding([2, 6])
-            .style(|_| theme::pill_badge(
-                theme::with_alpha(theme::ACCENT_AI, 0.5),
-                theme::with_alpha(theme::ACCENT_AI, 0.12),
-                theme::ACCENT_AI,
-            )),
-            Space::new().width(Length::Fill),
-            text(format!("{}", self.ai_messages.len()))
-                .size(10)
-                .font(Font::MONOSPACE)
-                .color(theme::TEXT_DIM),
-        ]
-        .spacing(8)
-        .padding([10, 12])
-        .align_y(alignment::Vertical::Center);
-
-        let mut history = column![].spacing(8).padding([10, 12]).width(Length::Fill);
-        for msg in &self.ai_messages {
-            let is_user = msg.role == ChatRole::User;
-            let (role_label, role_color) = if is_user {
-                ("YOU", theme::ACCENT_AI)
-            } else {
-                ("ASSISTANT", theme::TEXT_MUTED)
-            };
-
-            let bubble = container(
-                column![
-                    text(role_label)
-                        .size(9)
-                        .font(Font::MONOSPACE)
-                        .color(role_color),
-                    text(msg.text.clone()).size(11).color(theme::TEXT),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-            )
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(move |_| theme::chat_bubble(is_user));
-
-            history = history.push(bubble);
-        }
-
-        let mut chips = row![].spacing(4).align_y(alignment::Vertical::Center);
-        for prompt in QUICK_PROMPTS {
-            chips = chips.push(
-                button(text(prompt).size(9).font(Font::MONOSPACE))
-                    .padding([4, 7])
-                    .style(theme::filter_chip(false, theme::ACCENT_AI))
-                    .on_press(Message::SendQuickPrompt(prompt)),
-            );
-        }
-
-        let input = text_input("Describe a loop...", &self.ai_input)
-            .on_input(Message::AiInputChanged)
-            .on_submit(Message::SendAiChat)
-            .size(11)
-            .padding([7, 9])
-            .style(theme::dark_text_input)
-            .width(Length::Fill);
-
-        let send_btn = button(text("SEND").size(10).font(Font::MONOSPACE))
-            .padding([7, 11])
-            .style(theme::transport_button(true, theme::ACCENT_AI))
-            .on_press(Message::SendAiChat);
-
-        let composer = column![
-            chips,
-            row![input, send_btn]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center),
-        ]
-        .spacing(8)
-        .padding([10, 12]);
-
-        let content = column![
-            header,
-            container(Space::new())
-                .width(Length::Fill)
-                .height(1)
-                .style(|_| theme::h_divider()),
-            scrollable(history)
-                .height(Length::Fill)
-                .width(Length::Fill)
-                .style(theme::dark_scrollable),
-            container(Space::new())
-                .width(Length::Fill)
-                .height(1)
-                .style(|_| theme::h_divider()),
-            container(composer)
-                .width(Length::Fill)
-                .style(|_| theme::flat_bg(theme::BG_SURFACE_ALT)),
-        ]
-        .height(Length::Fill);
-
-        container(content)
-            .width(self.chat_width)
-            .height(Length::Fill)
-            .style(|_| theme::flat_bg(theme::BG_PANEL))
-            .into()
+        let key_source = self.effective_api_key().map(|(_, src)| src);
+        chat::view_panel(
+            ChatPanelProps {
+                width: self.chat_width,
+                messages: &self.ai_messages,
+                input: &self.ai_input,
+                ai_busy: self.ai_busy,
+                key_source,
+                settings_open: self.ai_settings_open,
+                key_input: &self.ai_key_input,
+                model_input: &self.ai_model_input,
+                settings_status: self.ai_settings_status.as_deref(),
+                settings_is_error: self.ai_settings_is_error,
+                available_models: &self.available_models,
+                fetching_models: self.fetching_models,
+            },
+            ChatCallbacks {
+                on_input: Message::AiInputChanged,
+                on_send: Message::SendAiChat,
+                on_quick_prompt: Message::SendQuickPrompt,
+                on_toggle_settings: Message::ToggleAiSettings,
+                on_key_input: Message::AiKeyInputChanged,
+                on_model_input: Message::AiModelInputChanged,
+                on_select_model: Message::SelectAiModel,
+                on_refresh_models: Message::RefreshModels,
+                on_save_settings: Message::SaveAiSettings,
+                on_clear_settings: Message::ClearAiSettings,
+            },
+        )
     }
 
     fn view_loop_library(&self) -> Element<'_, Message> {
@@ -1371,12 +1662,24 @@ impl App {
             );
         }
 
+        filters = filters.push(
+            button(text("AI").size(9).font(Font::MONOSPACE))
+                .padding([4, 6])
+                .style(theme::filter_chip(self.ai_only_filter, theme::ACCENT_PLAY))
+                .on_press(Message::ToggleAiFilter),
+        );
+
         let mut cards = column![].spacing(6).padding([6, 10]);
+        let mut matched_any = false;
         for pattern in self.project.patterns.iter().filter(|p| {
-            self.library_filter
+            let category_matches = self
+                .library_filter
                 .map(|cat| p.category == cat)
-                .unwrap_or(true)
+                .unwrap_or(true);
+            let ai_matches = !self.ai_only_filter || p.is_ai_generated;
+            category_matches && ai_matches
         }) {
+            matched_any = true;
             let accent = theme::from_rgb_array(pattern.color);
             let selected = pattern.id == self.selected_pattern_id;
             let dragging = self.dragging_library_pattern == Some(pattern.id);
@@ -1464,18 +1767,40 @@ impl App {
             .padding([6, 8])
             .align_y(alignment::Vertical::Center);
 
-            let card = container(card_body)
+            let previewing = self.previewing_pattern_id == Some(pattern.id);
+            let preview_label = if previewing { "■" } else { "▶" };
+            let preview_btn = button(text(preview_label).size(10).font(Font::MONOSPACE))
+                .padding([6, 8])
+                .style(theme::transport_button(previewing, theme::ACCENT_PLAY))
+                .on_press(Message::TogglePreviewPattern(pattern.id));
+
+            let draggable_body = mouse_area(card_body)
+                .on_press(Message::StartLibraryDrag(pattern.id))
+                .interaction(if dragging {
+                    mouse::Interaction::Grabbing
+                } else {
+                    mouse::Interaction::Grab
+                });
+
+            let card_row = row![draggable_body, container(preview_btn).padding([0, 6])]
+                .align_y(alignment::Vertical::Center);
+
+            let card = container(card_row)
                 .width(Length::Fill)
                 .style(move |_| theme::loop_card_container(selected, dragging, accent));
 
+            cards = cards.push(card);
+        }
+
+        if !matched_any && self.ai_only_filter {
             cards = cards.push(
-                mouse_area(card)
-                    .on_press(Message::StartLibraryDrag(pattern.id))
-                    .interaction(if dragging {
-                        mouse::Interaction::Grabbing
-                    } else {
-                        mouse::Interaction::Grab
-                    }),
+                container(
+                    text("No AI loops yet. Generate one in AI CHAT.")
+                        .size(10)
+                        .color(theme::TEXT_MUTED),
+                )
+                .padding([12, 8])
+                .width(Length::Fill),
             );
         }
 
@@ -1486,7 +1811,7 @@ impl App {
             container(Space::new())
                 .width(Length::Fill)
                 .height(1)
-                .style(|_| theme::h_divider()),
+                .style(|_| theme::divider()),
             scrollable(cards)
                 .height(Length::Fill)
                 .width(Length::Fill)
@@ -1514,8 +1839,6 @@ impl App {
             theme::BG_DEEP
         };
 
-        // Track header column aligned row-for-row with the timeline canvas.
-        // Keep child containers transparent so alpha is applied once on `header_col`.
         let ruler_spacer = container(
             text("TRACKS")
                 .size(10)
@@ -1541,7 +1864,7 @@ impl App {
                 container(Space::new())
                     .width(TRACK_HEADER_WIDTH)
                     .height(1)
-                    .style(|_| theme::h_divider()),
+                    .style(|_| theme::divider()),
             );
         }
 
@@ -1558,6 +1881,7 @@ impl App {
             selected_clip_id: self.selected_clip_id,
             dragging_library_pattern: self.dragging_library_pattern,
             transparent_bg: vis_on,
+            cache: &self.timeline_cache,
         };
         let canvas_w = tl.canvas_width();
         let canvas_h = tl.canvas_height();
@@ -1577,7 +1901,7 @@ impl App {
             container(Space::new())
                 .width(1)
                 .height(Length::Fill)
-                .style(|_| theme::v_divider()),
+                .style(|_| theme::divider()),
             container(timeline_scroll)
                 .width(Length::Fill)
                 .height(Length::Shrink)
@@ -1597,7 +1921,6 @@ impl App {
                 beat: self.project.playhead_beats,
                 is_playing: self.project.is_playing,
                 energy: compute_beat_energy(&self.project),
-                bpm: self.project.bpm as f32,
             })
             .width(Length::Fill)
             .height(Length::Fill);
@@ -1673,6 +1996,7 @@ impl App {
         let vol_slider = slider(0.0..=1.0, track.volume, move |v| {
             Message::SetTrackVolume(tid, v)
         })
+        .on_release(Message::CommitTrackVolume)
         .step(0.01_f32)
         .width(Length::Fill)
         .style(theme::track_slider(if audible {
@@ -1809,19 +2133,24 @@ impl App {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("project.json");
+            let (badge_label, badge_color) = if self.sync_active {
+                (format!("SYNC: {file_label}"), theme::ACCENT_LOOP)
+            } else {
+                (format!("SYNC OFF: {file_label}"), theme::TEXT_DIM)
+            };
             header = header.push(
                 container(
-                    text(format!("SYNC: {file_label}"))
+                    text(badge_label)
                         .size(9)
                         .font(Font::MONOSPACE)
-                        .color(theme::ACCENT_LOOP),
+                        .color(badge_color),
                 )
                 .padding([2, 6])
-                .style(|_| {
+                .style(move |_| {
                     theme::pill_badge(
-                        theme::with_alpha(theme::ACCENT_LOOP, 0.5),
-                        theme::with_alpha(theme::ACCENT_LOOP, 0.12),
-                        theme::ACCENT_LOOP,
+                        theme::with_alpha(badge_color, 0.5),
+                        theme::with_alpha(badge_color, 0.12),
+                        badge_color,
                     )
                 }),
             );

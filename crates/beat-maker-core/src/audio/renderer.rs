@@ -21,7 +21,7 @@ pub enum SynthBackend {
 
 impl SynthBackend {
     fn note_on(&mut self, channel: u8, category: Category, pitch: u8, velocity: u8, gain: f32) {
-        if velocity == 0 || gain <= 0.001 {
+        if velocity == 0 || !gain.is_finite() || gain <= 0.001 {
             return;
         }
         match self {
@@ -136,7 +136,8 @@ pub struct RenderEngine {
 }
 
 impl RenderEngine {
-    pub fn new(sample_rate: u32, snapshot: AudioSnapshot, synth: SynthBackend) -> Self {
+    pub fn new(sample_rate: u32, mut snapshot: AudioSnapshot, synth: SynthBackend) -> Self {
+        snapshot.bpm = snapshot.bpm.clamp(MIN_BPM, MAX_BPM);
         Self {
             sample_rate: sample_rate.max(8_000),
             snapshot: Box::new(snapshot),
@@ -149,24 +150,12 @@ impl RenderEngine {
         }
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
     pub fn is_playing(&self) -> bool {
         self.is_playing
     }
 
     pub fn playhead_beats(&self) -> f64 {
         self.playhead_beats
-    }
-
-    pub fn bpm(&self) -> u16 {
-        self.snapshot.bpm
-    }
-
-    pub fn loop_enabled(&self) -> bool {
-        self.snapshot.loop_enabled
     }
 
     pub fn set_playing(&mut self, playing: bool) {
@@ -199,12 +188,9 @@ impl RenderEngine {
         self.snapshot.bpm = bpm.clamp(MIN_BPM, MAX_BPM);
     }
 
-    pub fn set_loop_enabled(&mut self, enabled: bool) {
-        self.snapshot.loop_enabled = enabled;
-    }
-
     /// Swaps in a new snapshot without allocating or dropping the previous one.
-    pub fn replace_snapshot(&mut self, new_snapshot: Box<AudioSnapshot>) -> Box<AudioSnapshot> {
+    pub fn replace_snapshot(&mut self, mut new_snapshot: Box<AudioSnapshot>) -> Box<AudioSnapshot> {
+        new_snapshot.bpm = new_snapshot.bpm.clamp(MIN_BPM, MAX_BPM);
         let old = std::mem::replace(&mut self.snapshot, new_snapshot);
         let max_beat = self.snapshot.total_beats();
         if self.playhead_beats > max_beat {
@@ -217,12 +203,6 @@ impl RenderEngine {
     pub fn replace_synth(&mut self, new_synth: SynthBackend) -> SynthBackend {
         self.clear_tracked_notes();
         std::mem::replace(&mut self.synth, new_synth)
-    }
-
-    /// Triggers an immediate audition note (not tied to timeline transport).
-    pub fn preview_note(&mut self, category: Category, pitch: u8, velocity: u8) {
-        let ch = category_channel(category);
-        self.synth.note_on(ch, category, pitch, velocity, 0.85);
     }
 
     /// Renders stereo audio into `left` and `right` with sample-accurate note events.
@@ -418,6 +398,9 @@ impl RenderEngine {
         gain: f32,
         off_beat: f64,
     ) {
+        if velocity == 0 || !gain.is_finite() || gain <= 0.001 {
+            return;
+        }
         self.synth.note_on(channel, category, pitch, velocity, gain);
         if category == Category::Drums {
             return;
@@ -442,6 +425,11 @@ impl RenderEngine {
         }
 
         let target = empty_slot.unwrap_or(earliest_slot);
+        let evicted = self.active_notes[target];
+        if evicted.active {
+            self.synth
+                .note_off(evicted.channel, evicted.category, evicted.pitch);
+        }
         self.active_notes[target] = ActiveNote {
             active: true,
             off_beat,
@@ -464,6 +452,79 @@ impl RenderEngine {
     fn clear_tracked_notes(&mut self) {
         for slot in &mut self.active_notes {
             slot.active = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_engine_handles_zero_bpm_and_evicts_65th_note_with_note_off() {
+        let sample_rate = 22_050;
+        let snapshot = AudioSnapshot {
+            bpm: 0,
+            total_bars: 4,
+            loop_enabled: false,
+            notes: Vec::new(),
+        };
+        let mut engine = RenderEngine::new(
+            sample_rate,
+            snapshot,
+            SynthBackend::Fallback(FallbackSynth::new(sample_rate)),
+        );
+        assert_eq!(engine.snapshot.bpm, MIN_BPM);
+
+        // Also ensure replace_snapshot clamps bpm.
+        engine.replace_snapshot(Box::new(AudioSnapshot {
+            bpm: 999,
+            total_bars: 4,
+            loop_enabled: false,
+            notes: Vec::new(),
+        }));
+        assert_eq!(engine.snapshot.bpm, MAX_BPM);
+
+        // Render with zero-bpm-constructed snapshot should advance smoothly without NaN or panic.
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        engine.set_playing(true);
+        engine.render_block(&mut left, &mut right);
+        assert!(engine.playhead_beats().is_finite());
+        assert!(engine.playhead_beats() > 0.0);
+
+        // Trigger 65 distinct melodic notes. Place the earliest off_beat in the second
+        // half (slot 40, pitch 60) so it stays alive in FallbackSynth's 32-voice pool
+        // when the 65th note is added and RenderEngine evicts it.
+        let mut evict_engine = RenderEngine::new(
+            sample_rate,
+            AudioSnapshot {
+                bpm: 120,
+                total_bars: 4,
+                loop_enabled: false,
+                notes: Vec::new(),
+            },
+            SynthBackend::Fallback(FallbackSynth::new(sample_rate)),
+        );
+
+        for i in 0..MAX_ACTIVE_NOTES {
+            let off_beat = if i == 40 { 1.0 } else { 10.0 + i as f64 };
+            evict_engine.trigger_note(2, Category::Lead, 20 + i as u8, 100, 0.8, off_beat);
+        }
+        // Trigger 65th note -> evicts pitch 60 (slot 40) and calls note_off on it.
+        evict_engine.trigger_note(2, Category::Lead, 100, 100, 0.8, 20.0);
+        assert_eq!(evict_engine.active_notes[40].pitch, 100);
+        assert!(evict_engine.active_notes[40].active);
+
+        if let SynthBackend::Fallback(fb) = &evict_engine.synth {
+            assert!(
+                fb.voices_for_test()
+                    .iter()
+                    .any(|(pitch, active, releasing)| *pitch == 60 && *active && *releasing),
+                "evicted pitch 60 must have received note_off"
+            );
+        } else {
+            panic!("expected fallback synth");
         }
     }
 }

@@ -72,7 +72,7 @@ pub fn pill_badge(border_color: Color, bg: Color, text_color: Color) -> containe
     }
 }
 
-pub fn h_divider() -> container::Style {
+pub fn divider() -> container::Style {
     container::Style {
         background: Some(Background::Color(BORDER)),
         ..Default::default()
@@ -103,13 +103,6 @@ pub fn ai_badge_style() -> container::Style {
         with_alpha(ACCENT_AI, 0.28),
         rgb(0xE2, 0xDA, 0xFF),
     )
-}
-
-pub fn v_divider() -> container::Style {
-    container::Style {
-        background: Some(Background::Color(BORDER)),
-        ..Default::default()
-    }
 }
 
 pub fn transport_button(

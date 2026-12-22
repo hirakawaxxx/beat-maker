@@ -1,7 +1,9 @@
 use std::fmt;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::BUILTIN_SYNTH_NAME;
 use crate::model::{
     Category, ClipId, DEFAULT_STEPS_PER_BAR, LoopPattern, MAX_BPM, MIN_BPM, PatternId, PlacedClip,
     ProjectState, StepNote, Track, TrackId,
@@ -95,6 +97,9 @@ pub enum CoreError {
     },
     InvalidPatternName,
     InvalidPatternBars(u32),
+    InvalidNote {
+        reason: String,
+    },
     EmptyName,
     CategoryMismatch {
         track_category: Category,
@@ -105,6 +110,7 @@ pub enum CoreError {
         max_steps: u8,
     },
     EmptySoundFontName,
+    InvalidSoundFontName(String),
 }
 
 impl fmt::Display for CoreError {
@@ -139,6 +145,7 @@ impl fmt::Display for CoreError {
             CoreError::InvalidPatternBars(bars) => {
                 write!(f, "pattern bars {bars} must be between 1 and 8")
             }
+            CoreError::InvalidNote { reason } => write!(f, "invalid note: {reason}"),
             CoreError::EmptyName => write!(f, "name must not be empty"),
             CoreError::CategoryMismatch {
                 track_category,
@@ -153,11 +160,34 @@ impl fmt::Display for CoreError {
                 write!(f, "step {step} is out of range (0..{max_steps})")
             }
             CoreError::EmptySoundFontName => write!(f, "soundfont name must not be empty"),
+            CoreError::InvalidSoundFontName(name) => write!(
+                f,
+                "invalid soundfont name '{name}': must be a plain filename or '{BUILTIN_SYNTH_NAME}'"
+            ),
         }
     }
 }
 
 impl std::error::Error for CoreError {}
+
+/// Validates a soundfont selection name, rejecting empty names and path traversal.
+pub fn validate_soundfont_name(name: &str) -> Result<&str, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::EmptySoundFontName);
+    }
+    if trimmed == BUILTIN_SYNTH_NAME {
+        return Ok(trimmed);
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(CoreError::InvalidSoundFontName(trimmed.to_string()));
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err(CoreError::InvalidSoundFontName(trimmed.to_string())),
+    }
+}
 
 impl ProjectState {
     pub fn apply(&mut self, command: Command) -> Result<CommandOutcome, CoreError> {
@@ -396,6 +426,28 @@ impl ProjectState {
                     return Err(CoreError::InvalidPatternBars(bars));
                 }
 
+                let total_steps = u16::from(DEFAULT_STEPS_PER_BAR) * (bars as u16);
+                for note in &notes {
+                    if u16::from(note.step) >= total_steps {
+                        return Err(CoreError::InvalidNote {
+                            reason: format!(
+                                "step {} is out of range (0..{total_steps})",
+                                note.step
+                            ),
+                        });
+                    }
+                    if note.pitch > 127 {
+                        return Err(CoreError::InvalidNote {
+                            reason: format!("pitch {} is out of range (0..=127)", note.pitch),
+                        });
+                    }
+                    if note.velocity > 127 {
+                        return Err(CoreError::InvalidNote {
+                            reason: format!("velocity {} is out of range (0..=127)", note.velocity),
+                        });
+                    }
+                }
+
                 let pattern_id = PatternId(self.next_pattern_id);
                 self.next_pattern_id = self.next_pattern_id.saturating_add(1);
 
@@ -447,11 +499,8 @@ impl ProjectState {
                 })
             }
             Command::SelectSoundFont(name) => {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    return Err(CoreError::EmptySoundFontName);
-                }
-                self.soundfont_name = trimmed.to_string();
+                let valid = validate_soundfont_name(&name)?;
+                self.soundfont_name = valid.to_string();
                 Ok(CommandOutcome::None)
             }
         }

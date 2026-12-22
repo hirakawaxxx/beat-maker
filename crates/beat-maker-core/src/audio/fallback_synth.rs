@@ -83,10 +83,6 @@ impl FallbackSynth {
         }
     }
 
-    pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        self.sample_rate = sample_rate.max(8_000) as f32;
-    }
-
     #[inline]
     fn next_noise(&mut self) -> f32 {
         let mut x = self.rng_state;
@@ -115,7 +111,7 @@ impl FallbackSynth {
     }
 
     pub fn note_on(&mut self, category: Category, pitch: u8, velocity: u8, gain: f32) {
-        if velocity == 0 || gain <= 0.0 {
+        if velocity == 0 || !gain.is_finite() || gain <= 0.0 {
             return;
         }
         let vel_norm = (f32::from(velocity.min(127)) / 127.0).powf(1.25);
@@ -265,7 +261,9 @@ impl FallbackSynth {
                             v.env *= v.release_coeff;
                             v.env
                         } else {
-                            (-t / 0.045).exp()
+                            let natural = (-t / 0.045).exp();
+                            v.env = natural;
+                            natural
                         };
                         if env < 0.001 {
                             v.active = false;
@@ -413,6 +411,15 @@ impl FallbackSynth {
             right[i] = (sum_r * 0.85).tanh();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn voices_for_test(&self) -> Vec<(u8, bool, bool)> {
+        self.voices
+            .iter()
+            .filter(|v| v.active)
+            .map(|v| (v.pitch, v.active, v.releasing))
+            .collect()
+    }
 }
 
 #[inline]
@@ -445,4 +452,49 @@ fn metallic_hat(noise: f32, v: &mut Voice, sr: f32) -> f32 {
     let ring = if v.phase < 0.5 { 0.5 } else { -0.5 } + if v.phase2 < 0.5 { 0.5 } else { -0.5 };
     let mixed = noise * 0.72 + ring * 0.28;
     high_pass_step(mixed, &mut v.hp_prev_in, &mut v.hp_prev_out, 0.90)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_synth_ignores_nan_gain_and_closed_hat_tracks_env() {
+        let mut synth = FallbackSynth::new(44_100);
+        synth.note_on(Category::Lead, 60, 100, f32::NAN);
+        synth.note_on(Category::Bass, 36, 100, f32::INFINITY);
+        assert!(synth.voices.iter().all(|v| !v.active));
+
+        let mut left = vec![0.0_f32; 2205]; // ~50 ms
+        let mut right = vec![0.0_f32; 2205];
+        synth.note_on(Category::Drums, 42, 110, 0.9);
+        synth.render(&mut left, &mut right);
+
+        let hat = synth
+            .voices
+            .iter()
+            .find(|v| v.active && v.kind == VoiceKind::ClosedHat)
+            .expect("closed hat voice should still be active");
+        assert!(
+            hat.env > 0.0 && hat.env < 0.6,
+            "expected tracked closed hat env to decay naturally below 0.6, got {}",
+            hat.env
+        );
+
+        let prev_env = hat.env;
+        synth.all_notes_off(false);
+        let mut tail_l = vec![0.0_f32; 64];
+        let mut tail_r = vec![0.0_f32; 64];
+        synth.render(&mut tail_l, &mut tail_r);
+        let hat_after = synth
+            .voices
+            .iter()
+            .find(|v| v.kind == VoiceKind::ClosedHat)
+            .expect("closed hat slot");
+        assert!(
+            hat_after.env <= prev_env,
+            "expected env not to jump up on all_notes_off(false): before={prev_env}, after={}",
+            hat_after.env
+        );
+    }
 }

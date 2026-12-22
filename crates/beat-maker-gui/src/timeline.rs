@@ -1,7 +1,7 @@
 use beat_maker_core::{BEATS_PER_BAR, ClipId, PatternId, PlacedClip, ProjectState, TrackId};
 use iced::alignment;
 use iced::mouse;
-use iced::widget::canvas::{Action, Event, Frame, Geometry, Path, Program, Stroke, Text};
+use iced::widget::canvas::{Action, Cache, Event, Frame, Geometry, Path, Program, Stroke, Text};
 use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::theme;
@@ -67,6 +67,7 @@ pub struct TimelineCanvas<'a> {
     pub selected_clip_id: Option<ClipId>,
     pub dragging_library_pattern: Option<PatternId>,
     pub transparent_bg: bool,
+    pub cache: &'a Cache,
 }
 
 impl<'a> TimelineCanvas<'a> {
@@ -254,8 +255,9 @@ where
         ) {
             match std::mem::take(&mut state.mode) {
                 InteractionMode::DraggingClip(drag) => {
-                    if (drag.target_track_id != drag.origin_track_id
-                        || drag.target_start_bar != drag.origin_start_bar)
+                    if self.project.clip(drag.clip_id).is_some()
+                        && (drag.target_track_id != drag.origin_track_id
+                            || drag.target_start_bar != drag.origin_start_bar)
                         && self.is_category_compatible(drag.target_track_id, drag.pattern_id)
                     {
                         return Some(
@@ -298,6 +300,65 @@ where
                         );
                     }
                 }
+            }
+        }
+
+        // Handle clip dragging even if the pointer leaves the canvas bounds (clamped to bounds).
+        if matches!(state.mode, InteractionMode::DraggingClip(_)) {
+            match event {
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let mut changed = false;
+                    if let Some(pos) = cursor.position() {
+                        let clamped_x =
+                            (pos.x - bounds.x).clamp(0.0, (bounds.width - 1.0).max(0.0));
+                        let clamped_y = (pos.y - bounds.y)
+                            .clamp(RULER_HEIGHT, (bounds.height - 1.0).max(RULER_HEIGHT));
+                        let track_index = self.hit_track_index(clamped_y);
+                        let bar = self.hit_bar(clamped_x);
+                        let in_ruler = false;
+
+                        changed = state.in_ruler != in_ruler
+                            || state.bar != bar
+                            || state.track_index != track_index;
+                        state.in_ruler = in_ruler;
+                        state.bar = bar;
+                        state.track_index = track_index;
+
+                        if let InteractionMode::DraggingClip(drag) = &mut state.mode {
+                            let prev_track = drag.target_track_id;
+                            let prev_bar = drag.target_start_bar;
+
+                            if let Some(ti) = track_index
+                                && let Some(track) = self.project.tracks.get(ti)
+                            {
+                                drag.target_track_id = track.id;
+                            }
+                            if let Some(hover_bar) = bar {
+                                let max_start =
+                                    self.project.total_bars.saturating_sub(drag.length_bars);
+                                drag.target_start_bar = hover_bar
+                                    .saturating_sub(drag.grab_offset_bars)
+                                    .min(max_start);
+                            }
+
+                            if drag.target_track_id != prev_track
+                                || drag.target_start_bar != prev_bar
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    return if changed {
+                        Some(Action::request_redraw().and_capture())
+                    } else {
+                        Some(Action::capture())
+                    };
+                }
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                    state.mode = InteractionMode::Idle;
+                    return Some(Action::request_redraw().and_capture());
+                }
+                _ => return None,
             }
         }
 
@@ -453,246 +514,269 @@ where
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let width = bounds.width;
-        let height = bounds.height;
-        let total_bars = self.project.total_bars;
-        let grid_width = (total_bars as f32 * BAR_WIDTH).min(width);
+        let draw_static = |frame: &mut Frame, dragging_clip_id: Option<ClipId>| {
+            let width = bounds.width;
+            let height = bounds.height;
+            let total_bars = self.project.total_bars;
+            let grid_width = (total_bars as f32 * BAR_WIDTH).min(width);
 
-        // Background (skip when the 3D shader backdrop renders underneath)
-        if !self.transparent_bg {
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_DEEP);
-        }
-
-        // Ruler background
-        let ruler_bg = if self.transparent_bg {
-            theme::with_alpha(theme::BG_PANEL, 0.72)
-        } else {
-            theme::BG_PANEL
-        };
-        frame.fill_rectangle(Point::ORIGIN, Size::new(width, RULER_HEIGHT), ruler_bg);
-
-        // Alternating subtle track lane shading (muted lanes dimmed)
-        for (idx, track) in self.project.tracks.iter().enumerate() {
-            let y = RULER_HEIGHT + idx as f32 * TRACK_HEIGHT;
-            let audible = self.project.is_track_audible(track.id);
-            let lane_bg = if self.transparent_bg {
-                if !audible {
-                    theme::with_alpha(theme::rgb(0x0A, 0x0B, 0x0D), 0.50)
-                } else if idx % 2 == 1 {
-                    theme::with_alpha(theme::rgb(0x13, 0x15, 0x19), 0.38)
-                } else {
-                    theme::with_alpha(theme::BG_DEEP, 0.30)
-                }
-            } else if !audible {
-                theme::rgb(0x0D, 0x0E, 0x10)
-            } else if idx % 2 == 1 {
-                theme::rgb(0x13, 0x15, 0x19)
-            } else {
-                theme::BG_DEEP
-            };
-            frame.fill_rectangle(Point::new(0.0, y), Size::new(width, TRACK_HEIGHT), lane_bg);
-        }
-
-        // Subtle 4-bar section highlight tint in ruler
-        for bar in 0..total_bars {
-            if (bar / 4) % 2 == 0 {
-                let x = bar as f32 * BAR_WIDTH;
-                frame.fill_rectangle(
-                    Point::new(x, 0.0),
-                    Size::new(BAR_WIDTH, RULER_HEIGHT),
-                    theme::with_alpha(theme::TEXT, 0.025),
-                );
+            // Background (skip when the 3D shader backdrop renders underneath)
+            if !self.transparent_bg {
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_DEEP);
             }
-        }
 
-        // Vertical bar grid lines & ruler labels
-        for bar in 0..=total_bars {
-            let x = bar as f32 * BAR_WIDTH;
-            let is_phrase = bar % 4 == 0;
-
-            let line_color = if is_phrase {
-                theme::BORDER_STRONG
+            // Ruler background
+            let ruler_bg = if self.transparent_bg {
+                theme::with_alpha(theme::BG_PANEL, 0.72)
             } else {
-                theme::with_alpha(theme::BORDER, 0.65)
+                theme::BG_PANEL
             };
-            let line = Path::line(Point::new(x, 0.0), Point::new(x, height));
-            frame.stroke(
-                &line,
-                Stroke::default().with_color(line_color).with_width(1.0),
-            );
+            frame.fill_rectangle(Point::ORIGIN, Size::new(width, RULER_HEIGHT), ruler_bg);
 
-            if bar < total_bars {
-                // Minor beat ticks inside ruler
-                for beat in 1..BEATS_PER_BAR {
-                    let tx = x + (beat as f32 / BEATS_PER_BAR as f32) * BAR_WIDTH;
-                    let tick = Path::line(
-                        Point::new(tx, RULER_HEIGHT - 6.0),
-                        Point::new(tx, RULER_HEIGHT),
-                    );
-                    frame.stroke(
-                        &tick,
-                        Stroke::default().with_color(theme::BORDER).with_width(1.0),
-                    );
-                }
-
-                frame.fill_text(Text {
-                    content: format!("{}", bar + 1),
-                    position: Point::new(x + 6.0, RULER_HEIGHT * 0.5),
-                    color: if is_phrase {
-                        theme::TEXT
+            // Alternating subtle track lane shading (muted lanes dimmed)
+            for (idx, track) in self.project.tracks.iter().enumerate() {
+                let y = RULER_HEIGHT + idx as f32 * TRACK_HEIGHT;
+                let audible = self.project.is_track_audible(track.id);
+                let lane_bg = if self.transparent_bg {
+                    if !audible {
+                        theme::with_alpha(theme::rgb(0x0A, 0x0B, 0x0D), 0.50)
+                    } else if idx % 2 == 1 {
+                        theme::with_alpha(theme::rgb(0x13, 0x15, 0x19), 0.38)
                     } else {
-                        theme::TEXT_MUTED
-                    },
-                    size: 11.0.into(),
-                    font: Font::MONOSPACE,
-                    align_x: alignment::Horizontal::Left.into(),
-                    align_y: alignment::Vertical::Center,
-                    ..Text::default()
-                });
-            }
-        }
-
-        // Horizontal ruler separator & track dividers
-        let ruler_sep = Path::line(
-            Point::new(0.0, RULER_HEIGHT),
-            Point::new(grid_width.max(width), RULER_HEIGHT),
-        );
-        frame.stroke(
-            &ruler_sep,
-            Stroke::default()
-                .with_color(theme::BORDER_STRONG)
-                .with_width(1.0),
-        );
-
-        for idx in 1..=self.project.tracks.len() {
-            let y = RULER_HEIGHT + idx as f32 * TRACK_HEIGHT;
-            let sep = Path::line(Point::new(0.0, y), Point::new(width, y));
-            frame.stroke(
-                &sep,
-                Stroke::default().with_color(theme::BORDER).with_width(1.0),
-            );
-        }
-
-        // Placed clips
-        for clip in &self.project.clips {
-            let Some(track_idx) = self
-                .project
-                .tracks
-                .iter()
-                .position(|t| t.id == clip.track_id)
-            else {
-                continue;
-            };
-            let Some(pattern) = self.project.pattern(clip.pattern_id) else {
-                continue;
-            };
-
-            let audible = self.project.is_track_audible(clip.track_id);
-            let is_selected = self.selected_clip_id == Some(clip.id);
-            let is_dragging = matches!(
-                state.mode,
-                InteractionMode::DraggingClip(d) if d.clip_id == clip.id
-            );
-            let accent = theme::from_rgb_array(pattern.color);
-            let base_opacity = if audible { 1.0 } else { 0.36 };
-            let opacity = if is_dragging {
-                base_opacity * 0.28
-            } else {
-                base_opacity
-            };
-
-            let pad_x = 1.5;
-            let pad_y = 5.0;
-            let x = clip.start_bar as f32 * BAR_WIDTH + pad_x;
-            let y = RULER_HEIGHT + track_idx as f32 * TRACK_HEIGHT + pad_y;
-            let w = (clip.length_bars as f32 * BAR_WIDTH - pad_x * 2.0).max(4.0);
-            let h = TRACK_HEIGHT - pad_y * 2.0;
-
-            // Clip body (add dark backing over 3D shader so labels and steps stay legible)
-            let rect = Path::rounded_rectangle(Point::new(x, y), Size::new(w, h), 2.0.into());
-            if self.transparent_bg {
-                frame.fill(&rect, theme::with_alpha(theme::BG_DEEP, 0.65 * opacity));
-            }
-            frame.fill(&rect, theme::with_alpha(accent, 0.16 * opacity));
-
-            // Solid left accent bar
-            frame.fill_rectangle(
-                Point::new(x, y + 1.0),
-                Size::new(3.0, (h - 2.0).max(1.0)),
-                theme::with_alpha(accent, 0.95 * opacity),
-            );
-
-            // Pattern name header strip
-            frame.fill_rectangle(
-                Point::new(x + 3.0, y + 1.0),
-                Size::new((w - 4.0).max(0.0), 19.0),
-                theme::with_alpha(accent, 0.22 * opacity),
-            );
-
-            let max_chars = ((w - 12.0) / 6.2).floor().max(0.0) as usize;
-            let label = truncate_label(&pattern.name, max_chars);
-            if !label.is_empty() {
-                frame.fill_text(Text {
-                    content: label,
-                    position: Point::new(x + 7.0, y + 10.5),
-                    color: theme::with_alpha(theme::TEXT, opacity),
-                    size: 10.5.into(),
-                    font: Font::MONOSPACE,
-                    align_x: alignment::Horizontal::Left.into(),
-                    align_y: alignment::Vertical::Center,
-                    ..Text::default()
-                });
+                        theme::with_alpha(theme::BG_DEEP, 0.30)
+                    }
+                } else if !audible {
+                    theme::rgb(0x0D, 0x0E, 0x10)
+                } else if idx % 2 == 1 {
+                    theme::rgb(0x13, 0x15, 0x19)
+                } else {
+                    theme::BG_DEEP
+                };
+                frame.fill_rectangle(Point::new(0.0, y), Size::new(width, TRACK_HEIGHT), lane_bg);
             }
 
-            // Inner miniature step-note visualization
-            let inner_x = x + 6.0;
-            let inner_y = y + 25.0;
-            let inner_w = (w - 11.0).max(2.0);
-            let inner_h = (h - 31.0).max(6.0);
-            let steps = usize::from(pattern.steps_per_bar.max(1));
-            let step_slot = inner_w / steps as f32;
-            let bar_w = (step_slot - 1.5).max(1.5);
+            // Subtle 4-bar section highlight tint in ruler
+            for bar in 0..total_bars {
+                if (bar / 4) % 2 == 0 {
+                    let x = bar as f32 * BAR_WIDTH;
+                    frame.fill_rectangle(
+                        Point::new(x, 0.0),
+                        Size::new(BAR_WIDTH, RULER_HEIGHT),
+                        theme::with_alpha(theme::TEXT, 0.025),
+                    );
+                }
+            }
 
-            // Subtle baseline for steps
-            let baseline = Path::line(
-                Point::new(inner_x, inner_y + inner_h),
-                Point::new(inner_x + inner_w, inner_y + inner_h),
+            // Vertical bar grid lines & ruler labels
+            for bar in 0..=total_bars {
+                let x = bar as f32 * BAR_WIDTH;
+                let is_phrase = bar % 4 == 0;
+
+                let line_color = if is_phrase {
+                    theme::BORDER_STRONG
+                } else {
+                    theme::with_alpha(theme::BORDER, 0.65)
+                };
+                let line = Path::line(Point::new(x, 0.0), Point::new(x, height));
+                frame.stroke(
+                    &line,
+                    Stroke::default().with_color(line_color).with_width(1.0),
+                );
+
+                if bar < total_bars {
+                    // Minor beat ticks inside ruler
+                    for beat in 1..BEATS_PER_BAR {
+                        let tx = x + (beat as f32 / BEATS_PER_BAR as f32) * BAR_WIDTH;
+                        let tick = Path::line(
+                            Point::new(tx, RULER_HEIGHT - 6.0),
+                            Point::new(tx, RULER_HEIGHT),
+                        );
+                        frame.stroke(
+                            &tick,
+                            Stroke::default().with_color(theme::BORDER).with_width(1.0),
+                        );
+                    }
+
+                    frame.fill_text(Text {
+                        content: format!("{}", bar + 1),
+                        position: Point::new(x + 6.0, RULER_HEIGHT * 0.5),
+                        color: if is_phrase {
+                            theme::TEXT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        size: 11.0.into(),
+                        font: Font::MONOSPACE,
+                        align_x: alignment::Horizontal::Left.into(),
+                        align_y: alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                }
+            }
+
+            // Horizontal ruler separator & track dividers
+            let ruler_sep = Path::line(
+                Point::new(0.0, RULER_HEIGHT),
+                Point::new(grid_width.max(width), RULER_HEIGHT),
             );
             frame.stroke(
-                &baseline,
+                &ruler_sep,
                 Stroke::default()
-                    .with_color(theme::with_alpha(accent, 0.22 * opacity))
+                    .with_color(theme::BORDER_STRONG)
                     .with_width(1.0),
             );
 
-            for step in 0..steps {
-                if let Some(vel) = pattern.step_velocity(step as u8) {
-                    let norm = (vel as f32 / 127.0).clamp(0.25, 1.0);
-                    let bh = (inner_h * norm).max(3.0);
-                    let bx = inner_x + step as f32 * step_slot;
-                    let by = inner_y + (inner_h - bh);
-                    frame.fill_rectangle(
-                        Point::new(bx, by),
-                        Size::new(bar_w, bh),
-                        theme::with_alpha(accent, 0.88 * opacity),
-                    );
-                }
+            for idx in 1..=self.project.tracks.len() {
+                let y = RULER_HEIGHT + idx as f32 * TRACK_HEIGHT;
+                let sep = Path::line(Point::new(0.0, y), Point::new(width, y));
+                frame.stroke(
+                    &sep,
+                    Stroke::default().with_color(theme::BORDER).with_width(1.0),
+                );
             }
 
-            // Clip border (bright highlight when selected)
-            let (border_color, border_width) = if is_selected && !is_dragging {
-                (theme::CLIP_SELECTED, 1.75)
-            } else {
-                (theme::with_alpha(accent, 0.72 * opacity), 1.0)
-            };
-            frame.stroke(
-                &rect,
-                Stroke::default()
-                    .with_color(border_color)
-                    .with_width(border_width),
-            );
-        }
+            // Placed clips
+            for clip in &self.project.clips {
+                let Some(track_idx) = self
+                    .project
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == clip.track_id)
+                else {
+                    continue;
+                };
+                let Some(pattern) = self.project.pattern(clip.pattern_id) else {
+                    continue;
+                };
+
+                let audible = self.project.is_track_audible(clip.track_id);
+                let is_selected = self.selected_clip_id == Some(clip.id);
+                let is_dragging = dragging_clip_id == Some(clip.id);
+                let accent = theme::from_rgb_array(pattern.color);
+                let base_opacity = if audible { 1.0 } else { 0.36 };
+                let opacity = if is_dragging {
+                    base_opacity * 0.28
+                } else {
+                    base_opacity
+                };
+
+                let pad_x = 1.5;
+                let pad_y = 5.0;
+                let x = clip.start_bar as f32 * BAR_WIDTH + pad_x;
+                let y = RULER_HEIGHT + track_idx as f32 * TRACK_HEIGHT + pad_y;
+                let w = (clip.length_bars as f32 * BAR_WIDTH - pad_x * 2.0).max(4.0);
+                let h = TRACK_HEIGHT - pad_y * 2.0;
+
+                // Clip body (add dark backing over 3D shader so labels and steps stay legible)
+                let rect = Path::rounded_rectangle(Point::new(x, y), Size::new(w, h), 2.0.into());
+                if self.transparent_bg {
+                    frame.fill(&rect, theme::with_alpha(theme::BG_DEEP, 0.65 * opacity));
+                }
+                frame.fill(&rect, theme::with_alpha(accent, 0.16 * opacity));
+
+                // Solid left accent bar
+                frame.fill_rectangle(
+                    Point::new(x, y + 1.0),
+                    Size::new(3.0, (h - 2.0).max(1.0)),
+                    theme::with_alpha(accent, 0.95 * opacity),
+                );
+
+                // Pattern name header strip
+                frame.fill_rectangle(
+                    Point::new(x + 3.0, y + 1.0),
+                    Size::new((w - 4.0).max(0.0), 19.0),
+                    theme::with_alpha(accent, 0.22 * opacity),
+                );
+
+                let max_chars = ((w - 12.0) / 6.2).floor().max(0.0) as usize;
+                let label = truncate_label(&pattern.name, max_chars);
+                if !label.is_empty() {
+                    frame.fill_text(Text {
+                        content: label,
+                        position: Point::new(x + 7.0, y + 10.5),
+                        color: theme::with_alpha(theme::TEXT, opacity),
+                        size: 10.5.into(),
+                        font: Font::MONOSPACE,
+                        align_x: alignment::Horizontal::Left.into(),
+                        align_y: alignment::Vertical::Center,
+                        ..Text::default()
+                    });
+                }
+
+                // Inner miniature step-note visualization across the full clip length
+                let inner_x = x + 6.0;
+                let inner_y = y + 25.0;
+                let inner_w = (w - 11.0).max(2.0);
+                let inner_h = (h - 31.0).max(6.0);
+                let steps_per_bar = usize::from(pattern.steps_per_bar.max(1));
+                let draw_steps = (clip.length_bars.max(1) as usize).saturating_mul(steps_per_bar);
+                let pattern_steps = usize::from(pattern.total_steps().max(1));
+                let step_slot = inner_w / draw_steps as f32;
+                let bar_w = (step_slot - 1.5).max(1.5);
+
+                // Subtle baseline for steps
+                let baseline = Path::line(
+                    Point::new(inner_x, inner_y + inner_h),
+                    Point::new(inner_x + inner_w, inner_y + inner_h),
+                );
+                frame.stroke(
+                    &baseline,
+                    Stroke::default()
+                        .with_color(theme::with_alpha(accent, 0.22 * opacity))
+                        .with_width(1.0),
+                );
+
+                for step in 0..draw_steps {
+                    let pat_step = step % pattern_steps;
+                    if let Ok(step_u8) = u8::try_from(pat_step)
+                        && let Some(vel) = pattern.step_velocity(step_u8)
+                        && vel > 0
+                    {
+                        let norm = (vel as f32 / 127.0).clamp(0.25, 1.0);
+                        let bh = (inner_h * norm).max(3.0);
+                        let bx = inner_x + step as f32 * step_slot;
+                        let by = inner_y + (inner_h - bh);
+                        frame.fill_rectangle(
+                            Point::new(bx, by),
+                            Size::new(bar_w, bh),
+                            theme::with_alpha(accent, 0.88 * opacity),
+                        );
+                    }
+                }
+
+                // Clip border (bright highlight when selected)
+                let (border_color, border_width) = if is_selected && !is_dragging {
+                    (theme::CLIP_SELECTED, 1.75)
+                } else {
+                    (theme::with_alpha(accent, 0.72 * opacity), 1.0)
+                };
+                frame.stroke(
+                    &rect,
+                    Stroke::default()
+                        .with_color(border_color)
+                        .with_width(border_width),
+                );
+            }
+        };
+
+        let dragging_clip_id = match state.mode {
+            InteractionMode::DraggingClip(d) => Some(d.clip_id),
+            _ => None,
+        };
+        let static_geo = if dragging_clip_id.is_some() {
+            let mut frame = Frame::new(renderer, bounds.size());
+            draw_static(&mut frame, dragging_clip_id);
+            frame.into_geometry()
+        } else {
+            self.cache.draw(renderer, bounds.size(), |frame| {
+                draw_static(frame, None);
+            })
+        };
+
+        let mut overlay = Frame::new(renderer, bounds.size());
+        let width = bounds.width;
+        let height = bounds.height;
+        let total_bars = self.project.total_bars;
 
         // Drag ghost preview
         if let InteractionMode::DraggingClip(drag) = state.mode
@@ -706,7 +790,7 @@ where
         {
             if track.category == pattern.category {
                 self.draw_clip_ghost(
-                    &mut frame,
+                    &mut overlay,
                     track_idx,
                     drag.target_start_bar,
                     drag.length_bars,
@@ -715,7 +799,7 @@ where
                 );
             } else {
                 self.draw_disallowed_ghost(
-                    &mut frame,
+                    &mut overlay,
                     track_idx,
                     drag.target_start_bar,
                     drag.length_bars,
@@ -731,7 +815,7 @@ where
             let length_bars = pattern.bars.min(total_bars).max(1);
             if track.category == pattern.category {
                 self.draw_clip_ghost(
-                    &mut frame,
+                    &mut overlay,
                     ti,
                     start_bar,
                     length_bars,
@@ -739,7 +823,7 @@ where
                     theme::from_rgb_array(pattern.color),
                 );
             } else {
-                self.draw_disallowed_ghost(&mut frame, ti, start_bar, length_bars);
+                self.draw_disallowed_ghost(&mut overlay, ti, start_bar, length_bars);
             }
         } else if !state.in_ruler
             && !self.hovering_clip(state)
@@ -758,15 +842,15 @@ where
 
                 let preview =
                     Path::rounded_rectangle(Point::new(x, y), Size::new(w, h), 2.0.into());
-                frame.fill(&preview, theme::with_alpha(accent, 0.08));
-                frame.stroke(
+                overlay.fill(&preview, theme::with_alpha(accent, 0.08));
+                overlay.stroke(
                     &preview,
                     Stroke::default()
                         .with_color(theme::with_alpha(accent, 0.85))
                         .with_width(1.25),
                 );
             } else {
-                self.draw_disallowed_ghost(&mut frame, ti, bar, span);
+                self.draw_disallowed_ghost(&mut overlay, ti, bar, span);
             }
         }
 
@@ -775,7 +859,7 @@ where
         let clamped_x = playhead_x.clamp(0.0, width);
 
         let playhead_line = Path::line(Point::new(clamped_x, 0.0), Point::new(clamped_x, height));
-        frame.stroke(
+        overlay.stroke(
             &playhead_line,
             Stroke::default()
                 .with_color(theme::PLAYHEAD)
@@ -788,7 +872,7 @@ where
             b.line_to(Point::new(clamped_x, 9.0));
             b.close();
         });
-        frame.fill(&cap, theme::PLAYHEAD);
+        overlay.fill(&cap, theme::PLAYHEAD);
 
         // Subtle ruler highlight when hovering ruler
         if state.in_ruler
@@ -796,7 +880,7 @@ where
             && let Some(bar) = state.bar
         {
             let x = bar as f32 * BAR_WIDTH;
-            frame.fill_rectangle(
+            overlay.fill_rectangle(
                 Point::new(x, 0.0),
                 Size::new(BAR_WIDTH, RULER_HEIGHT),
                 Color {
@@ -806,7 +890,7 @@ where
             );
         }
 
-        vec![frame.into_geometry()]
+        vec![static_geo, overlay.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -877,4 +961,49 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_label_handles_bounds_and_utf8() {
+        assert_eq!(truncate_label("Kick Loop", 0), "");
+        assert_eq!(truncate_label("Kick", 4), "Kick");
+        assert_eq!(truncate_label("Kick", 2), "Ki");
+        assert_eq!(truncate_label("Kick Loop", 6), "Kick …");
+        assert_eq!(truncate_label("ドラムパターン", 4), "ドラム…");
+    }
+
+    #[test]
+    fn hit_testing_maps_coordinates_to_bars_and_tracks() {
+        let project = ProjectState::demo_preset();
+        let cache = Cache::default();
+        let canvas = TimelineCanvas {
+            project: &project,
+            selected_pattern_id: PatternId(1),
+            selected_clip_id: None,
+            dragging_library_pattern: None,
+            transparent_bg: false,
+            cache: &cache,
+        };
+
+        assert_eq!(canvas.hit_bar(-1.0), None);
+        assert_eq!(canvas.hit_bar(0.0), Some(0));
+        assert_eq!(canvas.hit_bar(BAR_WIDTH * 2.5), Some(2));
+        assert_eq!(canvas.hit_bar(BAR_WIDTH * project.total_bars as f32), None);
+
+        assert_eq!(canvas.hit_track_index(0.0), None);
+        assert_eq!(canvas.hit_track_index(RULER_HEIGHT - 0.1), None);
+        assert_eq!(canvas.hit_track_index(RULER_HEIGHT), Some(0));
+        assert_eq!(
+            canvas.hit_track_index(RULER_HEIGHT + TRACK_HEIGHT + 1.0),
+            Some(1)
+        );
+        assert_eq!(
+            canvas.hit_track_index(RULER_HEIGHT + TRACK_HEIGHT * project.tracks.len() as f32),
+            None
+        );
+    }
 }

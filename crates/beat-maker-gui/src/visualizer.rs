@@ -11,7 +11,7 @@ struct Uniforms {
     beat: f32,
     energy: f32,
     is_playing: f32,
-    bpm: f32,
+    _pad0: f32,
     pad: vec2<f32>,
 };
 
@@ -268,12 +268,19 @@ pub fn compute_beat_energy(project: &ProjectState) -> f32 {
         let Some(pattern) = project.pattern(clip.pattern_id) else {
             continue;
         };
+        let bar_in_pattern = (cur_bar - clip.start_bar) % pattern.bars.max(1);
         let steps_per_bar = pattern.steps_per_bar.max(1);
         let step_pos = (beat_in_bar / BEATS_PER_BAR as f32) * f32::from(steps_per_bar);
-        let cur_step = (step_pos.floor() as u32 % u32::from(steps_per_bar)) as u8;
+        let step_in_bar = step_pos.floor() as u32 % u32::from(steps_per_bar);
+        let cur_step = bar_in_pattern
+            .saturating_mul(u32::from(steps_per_bar))
+            .saturating_add(step_in_bar);
         let step_frac = step_pos.fract();
 
-        if let Some(vel) = pattern.step_velocity(cur_step) {
+        if let Ok(step_u8) = u8::try_from(cur_step)
+            && let Some(vel) = pattern.step_velocity(step_u8)
+            && vel > 0
+        {
             let vel_norm = (f32::from(vel) / 127.0).clamp(0.25, 1.0);
             let vol = project
                 .track(clip.track_id)
@@ -292,7 +299,6 @@ pub struct BeatVisualizer {
     pub beat: f32,
     pub is_playing: bool,
     pub energy: f32,
-    pub bpm: f32,
 }
 
 impl<Message> shader::Program<Message> for BeatVisualizer {
@@ -309,7 +315,6 @@ impl<Message> shader::Program<Message> for BeatVisualizer {
             beat: self.beat,
             is_playing: self.is_playing,
             energy: self.energy,
-            bpm: self.bpm,
         }
     }
 }
@@ -319,7 +324,6 @@ pub struct VisualizerPrimitive {
     beat: f32,
     is_playing: bool,
     energy: f32,
-    bpm: f32,
 }
 
 impl VisualizerPrimitive {
@@ -330,7 +334,7 @@ impl VisualizerPrimitive {
             self.beat,
             self.energy.clamp(0.0, 1.0),
             if self.is_playing { 1.0 } else { 0.0 },
-            self.bpm,
+            0.0,
             0.0,
             0.0,
         ];
@@ -503,7 +507,6 @@ mod tests {
             beat: 4.5,
             is_playing: true,
             energy: 0.75,
-            bpm: 128.0,
         };
         let bytes = prim.encode_uniforms(1024.0, 512.0);
         assert_eq!(bytes.len(), UNIFORM_SIZE);
@@ -514,8 +517,74 @@ mod tests {
         assert_eq!(read(2), 4.5);
         assert_eq!(read(3), 0.75);
         assert_eq!(read(4), 1.0);
-        assert_eq!(read(5), 128.0);
+        assert_eq!(read(5), 0.0);
         assert_eq!(read(6), 0.0);
         assert_eq!(read(7), 0.0);
+    }
+
+    #[test]
+    fn two_bar_pattern_does_not_pulse_on_silent_bar_two_and_ignores_zero_velocity() {
+        use beat_maker_core::{Category, ClipId, LoopPattern, PatternId, PlacedClip, StepNote};
+
+        let mut project = ProjectState::demo_preset();
+        project.clips.clear();
+        let pattern = LoopPattern {
+            id: PatternId(99),
+            name: "Warm Pad Test".to_string(),
+            category: Category::Chords,
+            bars: 2,
+            steps_per_bar: 16,
+            color: Category::Chords.accent_rgb(),
+            notes: vec![
+                StepNote {
+                    step: 0,
+                    pitch: 60,
+                    velocity: 110,
+                },
+                StepNote {
+                    step: 16,
+                    pitch: 60,
+                    velocity: 0,
+                },
+            ],
+            is_ai_generated: false,
+        };
+        project.patterns.push(pattern);
+        let chords_track = project
+            .tracks
+            .iter()
+            .find(|t| t.category == Category::Chords)
+            .expect("demo has chords track")
+            .id;
+        project.clips.push(PlacedClip {
+            id: ClipId(99),
+            track_id: chords_track,
+            pattern_id: PatternId(99),
+            start_bar: 0,
+            length_bars: 2,
+        });
+        project.is_playing = true;
+
+        // Bar 1, beat 0 (step 0) has velocity 110 -> adds note_hit energy.
+        project.playhead_beats = 0.0;
+        let bar1_energy = compute_beat_energy(&project);
+
+        // Bar 2, beat 0 (step 16) has velocity 0 -> must NOT add note_hit energy.
+        project.playhead_beats = 4.0;
+        let bar2_energy = compute_beat_energy(&project);
+
+        // Baseline without any clips at beat 0.
+        project.clips.clear();
+        project.playhead_beats = 4.0;
+        let silent_baseline = compute_beat_energy(&project);
+
+        assert!(
+            bar1_energy > silent_baseline + 0.1,
+            "expected bar 1 hit ({bar1_energy}) > baseline ({silent_baseline})"
+        );
+        assert!(
+            (bar2_energy - silent_baseline).abs() < 1e-6,
+            "expected silent/zero-velocity bar 2 ({bar2_energy}) == baseline ({silent_baseline})"
+        );
     }
 }

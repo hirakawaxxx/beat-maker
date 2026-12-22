@@ -7,14 +7,14 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rustysynth::Synthesizer;
 
-use crate::audio::AudioError;
 use crate::audio::fallback_synth::FallbackSynth;
 use crate::audio::renderer::{RenderEngine, SynthBackend, load_soundfont_synth};
 use crate::audio::snapshot::AudioSnapshot;
-use crate::model::{Category, ProjectState};
+use crate::audio::{AudioError, float_to_i16};
+use crate::model::{LoopPattern, ProjectState};
 
 const CMD_QUEUE_CAPACITY: usize = 128;
-const GARBAGE_QUEUE_CAPACITY: usize = 64;
+const GARBAGE_QUEUE_CAPACITY: usize = 128;
 const CALLBACK_BUFFER_FRAMES: usize = 4096;
 
 /// Lock-free playhead and transport state shared between the audio callback and UI.
@@ -52,15 +52,9 @@ enum EngineCommand {
     Stop,
     SeekBeat(f64),
     SetBpm(u16),
-    SetLoop(bool),
     LoadSnapshot(Box<AudioSnapshot>),
     UseSoundFont(Box<Synthesizer>),
     UseFallback,
-    PreviewNote {
-        category: Category,
-        pitch: u8,
-        velocity: u8,
-    },
 }
 
 #[allow(dead_code)]
@@ -121,14 +115,17 @@ impl AudioEngine {
 
         let mut drain_and_render =
             move |frames: usize, write_frame: &mut dyn FnMut(usize, f32, f32)| {
-                // Drain pending commands without blocking or allocating.
-                while let Ok(cmd) = cmd_rx.pop() {
+                // Drain pending commands without blocking, allocating, or dropping retired items.
+                // Stop draining if the garbage queue is full so replaced Box values cannot drop on the RT thread.
+                while !garbage_tx.is_full() {
+                    let Ok(cmd) = cmd_rx.pop() else {
+                        break;
+                    };
                     match cmd {
                         EngineCommand::SetPlaying(playing) => engine.set_playing(playing),
                         EngineCommand::Stop => engine.stop(),
                         EngineCommand::SeekBeat(beat) => engine.seek_beat(beat),
                         EngineCommand::SetBpm(bpm) => engine.set_bpm(bpm),
-                        EngineCommand::SetLoop(enabled) => engine.set_loop_enabled(enabled),
                         EngineCommand::LoadSnapshot(snapshot) => {
                             let old = engine.replace_snapshot(snapshot);
                             let _ = garbage_tx.push(GarbageItem::Snapshot(old));
@@ -146,13 +143,6 @@ impl AudioEngine {
                             if let SynthBackend::SoundFont(old_sf) = old {
                                 let _ = garbage_tx.push(GarbageItem::Synth(old_sf));
                             }
-                        }
-                        EngineCommand::PreviewNote {
-                            category,
-                            pitch,
-                            velocity,
-                        } => {
-                            engine.preview_note(category, pitch, velocity);
                         }
                     }
                 }
@@ -268,7 +258,22 @@ impl AudioEngine {
     }
 
     pub fn sync_project(&mut self, project: &ProjectState) {
+        self.collect_garbage();
         let snapshot = Box::new(AudioSnapshot::from_project(project));
+        let _ = self.cmd_tx.push(EngineCommand::LoadSnapshot(snapshot));
+    }
+
+    pub fn start_pattern_preview(&mut self, pattern: &LoopPattern, bpm: u16) {
+        self.collect_garbage();
+        let snapshot = Box::new(AudioSnapshot::from_pattern_preview(pattern, bpm));
+        let _ = self.cmd_tx.push(EngineCommand::LoadSnapshot(snapshot));
+        let _ = self.cmd_tx.push(EngineCommand::SeekBeat(0.0));
+        let _ = self.cmd_tx.push(EngineCommand::SetPlaying(true));
+    }
+
+    pub fn sync_pattern_preview(&mut self, pattern: &LoopPattern, bpm: u16) {
+        self.collect_garbage();
+        let snapshot = Box::new(AudioSnapshot::from_pattern_preview(pattern, bpm));
         let _ = self.cmd_tx.push(EngineCommand::LoadSnapshot(snapshot));
     }
 
@@ -288,28 +293,23 @@ impl AudioEngine {
         let _ = self.cmd_tx.push(EngineCommand::SetBpm(bpm));
     }
 
-    pub fn set_loop_enabled(&mut self, enabled: bool) {
-        let _ = self.cmd_tx.push(EngineCommand::SetLoop(enabled));
-    }
-
-    pub fn preview_note(&mut self, category: Category, pitch: u8, velocity: u8) {
-        let _ = self.cmd_tx.push(EngineCommand::PreviewNote {
-            category,
-            pitch,
-            velocity,
-        });
-    }
-
-    /// Loads a `.sf2` file on the calling thread and swaps it onto the audio thread.
-    pub fn load_soundfont_file(&mut self, path: &Path) -> Result<(), AudioError> {
-        let synth = load_soundfont_synth(path, self.sample_rate)?;
+    /// Swaps a pre-loaded SoundFont synthesizer onto the audio thread without doing file I/O.
+    pub fn install_soundfont_synth(&mut self, synth: Box<Synthesizer>) -> Result<(), AudioError> {
+        self.collect_garbage();
         self.cmd_tx
             .push(EngineCommand::UseSoundFont(synth))
             .map_err(|_| AudioError::Device("audio command queue full".to_string()))?;
         Ok(())
     }
 
+    /// Loads a `.sf2` file on the calling thread and swaps it onto the audio thread.
+    pub fn load_soundfont_file(&mut self, path: &Path) -> Result<(), AudioError> {
+        let synth = load_soundfont_synth(path, self.sample_rate)?;
+        self.install_soundfont_synth(synth)
+    }
+
     pub fn use_fallback_synth(&mut self) {
+        self.collect_garbage();
         let _ = self.cmd_tx.push(EngineCommand::UseFallback);
     }
 
@@ -319,11 +319,6 @@ impl AudioEngine {
             drop(item);
         }
     }
-}
-
-#[inline]
-fn float_to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
 }
 
 #[inline]

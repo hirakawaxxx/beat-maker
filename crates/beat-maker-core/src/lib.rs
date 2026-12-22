@@ -2,21 +2,23 @@ pub mod audio;
 pub mod command;
 pub mod model;
 pub mod persistence;
+pub mod views;
 
 #[cfg(feature = "audio-output")]
 pub use audio::{AudioEngine, TransportClock};
 pub use audio::{
     AudioError, AudioSnapshot, BUILTIN_SYNTH_NAME, ExportReport, FallbackSynth, RenderEngine,
-    ScheduledNote, SynthBackend, category_channel, configure_gm_soundfont, default_gm_program,
-    default_note_duration_beats, discover_soundfonts, export_project_json, export_wav,
+    ScheduledNote, SynthBackend, Synthesizer, category_channel, configure_gm_soundfont,
+    default_gm_program, default_note_duration_beats, discover_soundfonts, export_wav,
     load_soundfont_synth,
 };
-pub use command::{Command, CommandOutcome, CoreError};
+pub use command::{Command, CommandOutcome, CoreError, validate_soundfont_name};
 pub use model::{
     BEATS_PER_BAR, Category, ClipId, DEFAULT_STEPS_PER_BAR, LoopPattern, MAX_BPM, MIN_BPM,
     PatternId, PlacedClip, ProjectState, StepNote, Track, TrackId, draft_pattern_from_prompt,
 };
 pub use persistence::{PersistenceError, load_project_json, save_project_json_atomic};
+pub use views::{ClipView, PatternView, ProjectSummary, TrackView};
 
 #[cfg(test)]
 mod tests {
@@ -797,5 +799,136 @@ mod tests {
         assert_eq!(names, vec!["Alpha.SF2", "zeta.sf2"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_snapshot_from_pattern_preview_schedules_and_renders() {
+        let project = ProjectState::demo_preset();
+        let pattern = project.patterns.first().unwrap();
+        let snap = AudioSnapshot::from_pattern_preview(pattern, 120);
+
+        assert_eq!(snap.bpm, 120);
+        assert_eq!(snap.total_bars, pattern.bars.max(1));
+        assert!(snap.loop_enabled);
+        assert!(!snap.notes.is_empty());
+        assert_eq!(snap.notes.len(), pattern.notes.len());
+
+        let expected_channel = category_channel(pattern.category);
+        assert!(snap.notes.iter().all(|n| n.channel == expected_channel));
+        assert!(
+            snap.notes
+                .iter()
+                .all(|n| (n.gain - 0.9).abs() < f32::EPSILON)
+        );
+        for pair in snap.notes.windows(2) {
+            assert!(pair[0].beat_pos <= pair[1].beat_pos);
+        }
+
+        let sample_rate = 22_050;
+        let mut engine = RenderEngine::new(
+            sample_rate,
+            snap,
+            SynthBackend::Fallback(FallbackSynth::new(sample_rate)),
+        );
+        engine.set_playing(true);
+
+        let mut left = vec![0.0_f32; 1024];
+        let mut right = vec![0.0_f32; 1024];
+        let mut peak = 0.0_f32;
+        for _ in 0..10 {
+            engine.render_block(&mut left, &mut right);
+            for s in left.iter().chain(right.iter()) {
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(
+            peak > 0.01,
+            "expected non-zero preview audio peak, got {peak}"
+        );
+    }
+
+    #[test]
+    fn select_soundfont_rejects_path_traversal() {
+        let mut state = ProjectState::demo_preset();
+        for bad in [
+            "/dev/zero",
+            "../secret.sf2",
+            "a/b.sf2",
+            "a\\b.sf2",
+            "..",
+            ".",
+        ] {
+            let err = state
+                .apply(Command::SelectSoundFont(bad.to_string()))
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidSoundFontName(_)),
+                "expected InvalidSoundFontName for {bad:?}, got {err:?}"
+            );
+        }
+
+        state
+            .apply(Command::SelectSoundFont(BUILTIN_SYNTH_NAME.to_string()))
+            .unwrap();
+        assert_eq!(state.soundfont_name, BUILTIN_SYNTH_NAME);
+        assert_eq!(validate_soundfont_name("Kit.sf2").unwrap(), "Kit.sf2");
+    }
+
+    #[test]
+    fn create_pattern_rejects_out_of_range_notes() {
+        let mut state = ProjectState::demo_preset();
+        let cases = [
+            StepNote {
+                step: 16,
+                pitch: 60,
+                velocity: 100,
+            },
+            StepNote {
+                step: 0,
+                pitch: 128,
+                velocity: 100,
+            },
+            StepNote {
+                step: 0,
+                pitch: 60,
+                velocity: 128,
+            },
+        ];
+
+        for bad_note in cases {
+            let err = state
+                .apply(Command::CreatePattern {
+                    name: "Bad".to_string(),
+                    category: Category::Lead,
+                    bars: 1,
+                    notes: vec![bad_note],
+                    is_ai_generated: false,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidNote { .. }),
+                "expected InvalidNote for {bad_note:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_wav_rejects_low_sample_rate() {
+        let project = ProjectState::demo_preset();
+        let wav_path =
+            std::env::temp_dir().join(format!("beat_maker_low_sr_{}.wav", std::process::id()));
+        let err = export_wav(&project, &wav_path, 4_000, None).unwrap_err();
+        assert!(matches!(err, AudioError::InvalidSampleRate(4_000)));
+        assert!(!wav_path.exists());
+    }
+
+    #[test]
+    fn position_bar_beat_clamps_end_of_song() {
+        let mut state = ProjectState::demo_preset();
+        state.playhead_beats = state.total_beats();
+        assert_eq!(state.position_bar_beat(), (16, 4));
+
+        state.playhead_beats = 0.0;
+        assert_eq!(state.position_bar_beat(), (1, 1));
     }
 }
